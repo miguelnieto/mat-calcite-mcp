@@ -1,0 +1,384 @@
+package com.github.vlsi.mat.tests.calcite;
+
+import io.github.miguelnieto.matcalcitemcp.parse.ParseCommand;
+
+import org.eclipse.mat.SnapshotException;
+import org.eclipse.mat.snapshot.ISnapshot;
+import org.eclipse.mat.snapshot.SnapshotFactory;
+import org.eclipse.mat.snapshot.UnreachableObjectsHistogram;
+import org.eclipse.mat.snapshot.model.GCRootInfo;
+import org.eclipse.mat.snapshot.model.IClass;
+import org.eclipse.mat.snapshot.model.IObject;
+import org.eclipse.mat.snapshot.model.IStackFrame;
+import org.eclipse.mat.snapshot.model.IThreadStack;
+import org.eclipse.mat.util.VoidProgressListener;
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.lang.management.ManagementFactory;
+import java.lang.ref.SoftReference;
+import java.lang.ref.WeakReference;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
+import javax.management.ObjectName;
+
+/**
+ * The {@code --parse} command: the index files it writes must be the ones MAT writes, and MAT must open the dump from
+ * them without parsing it again.
+ */
+public class ParseCommandTests {
+  /** The index files besides the master index, which holds file paths, and the class retained size cache. */
+  private static final String[] SAME_BYTES = {"idx.index", "o2c.index", "a2s.index", "o2hprof.index",
+      "outbound.index", "inbound.index", "domIn.index", "domOut.index", "o2ret.index", "threads"};
+
+  private Path directory;
+
+  @Before
+  public void createDirectory() throws IOException {
+    directory = Files.createTempDirectory("parse-command");
+  }
+
+  @After
+  public void deleteDirectory() throws IOException {
+    try (Stream<Path> files = Files.walk(directory)) {
+      for (Path p : (Iterable<Path>) files.sorted(Comparator.reverseOrder())::iterator) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
+  private static File sampleDump() {
+    return new File(System.getProperty("test.dumps", "dumps"), "mvn1m_jdk18.hprof");
+  }
+
+  /** Copies the dump into a directory of its own (index files go next to the dump). */
+  private File copy(File dump, String name) throws IOException {
+    Path dir = Files.createDirectories(directory.resolve(name));
+    Path copy = dir.resolve(dump.getName());
+    Files.copy(dump.toPath(), copy);
+    return copy.toFile();
+  }
+
+  /** The prefix of MAT's index files: the path without the extension, and a dot. */
+  private static String prefix(File dump) {
+    String path = dump.getAbsolutePath();
+    return path.substring(0, path.lastIndexOf('.') + 1);
+  }
+
+  private static final class Run {
+    int exit;
+    String out;
+    String err;
+  }
+
+  private static Run parse(String... args) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    List<String> all = new ArrayList<>();
+    all.add("--parse");
+    all.addAll(Arrays.asList(args));
+    Run run = new Run();
+    run.exit = ParseCommand.run(all.toArray(new String[0]), new PrintStream(out, true), new PrintStream(err, true));
+    run.out = out.toString(StandardCharsets.UTF_8);
+    run.err = err.toString(StandardCharsets.UTF_8);
+    System.out.println(run.out);
+    System.out.println(run.err);
+    return run;
+  }
+
+  /** Files of the directory and their modification times. */
+  private static Map<String, Long> files(File dir) {
+    Map<String, Long> result = new TreeMap<>();
+    File[] files = dir.listFiles();
+    if (files != null) {
+      for (File f : files) {
+        result.put(f.getName(), f.lastModified());
+      }
+    }
+    return result;
+  }
+
+  @Test
+  public void sampleDumpGetsTheIndexesMatBuilds() throws Exception {
+    compareWithMat(sampleDump());
+  }
+
+  /**
+   * A dump of this JVM, with garbage (not a live-only dump), threads holding locals, objects of a class loaded by a
+   * class loader of its own, and weak and soft references.
+   */
+  @Test
+  public void dumpOfThisJvmGetsTheIndexesMatBuilds() throws Exception {
+    File dump = directory.resolve("self.hprof").toFile();
+    Object[] keep = new Object[4];
+    URLClassLoader loader = new URLClassLoader(new URL[] {directory.toUri().toURL()}, null);
+    keep[0] = loader;
+    keep[1] = new WeakReference<>(new byte[10_000]);
+    keep[2] = new SoftReference<>(new ArrayList<>(List.of("a", "b", new int[7])));
+    keep[3] = Class.forName("java.util.ArrayList", true, loader).getDeclaredConstructor().newInstance();
+    CountDownLatch holding = new CountDownLatch(2);
+    CountDownLatch done = new CountDownLatch(1);
+    List<Thread> threads = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      int k = i;
+      Thread t = new Thread(() -> {
+        Object local = new long[100 + k];
+        holding.countDown();
+        try {
+          done.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        if (local.hashCode() == 42) {
+          System.out.println(local);
+        }
+      }, "parse-test-" + i);
+      t.setDaemon(true);
+      t.start();
+      threads.add(t);
+    }
+    try {
+      holding.await();
+      System.gc();
+      for (int i = 0; i < 1000; i++) {
+        keep[3].hashCode();
+        Object garbage = new Object[] {"garbage" + i, new int[i % 20]};
+        garbage.hashCode();
+      }
+      ManagementFactory.getPlatformMBeanServer().invoke(new ObjectName("com.sun.management:type=HotSpotDiagnostic"),
+          "dumpHeap", new Object[] {dump.getAbsolutePath(), Boolean.FALSE},
+          new String[] {String.class.getName(), boolean.class.getName()});
+    } finally {
+      done.countDown();
+      for (Thread t : threads) {
+        t.join();
+      }
+      loader.close();
+    }
+    Assert.assertNotNull(keep[1]);
+    compareWithMat(dump);
+  }
+
+  private void compareWithMat(File original) throws Exception {
+    File byMat = copy(original, "mat");
+    File byCommand = copy(original, "command");
+
+    // MAT's own parse
+    SnapshotFactory.dispose(SnapshotFactory.openSnapshot(byMat, new HashMap<>(), new VoidProgressListener()));
+
+    Run run = parse(byCommand.getAbsolutePath());
+    Assert.assertEquals(run.out + run.err, 0, run.exit);
+    Assert.assertFalse(run.out, run.out.contains("MAT's own parser"));
+    Assert.assertTrue(run.out, run.out.contains("Indexed "));
+
+    String matPrefix = prefix(byMat);
+    String commandPrefix = prefix(byCommand);
+    for (String suffix : SAME_BYTES) {
+      Assert.assertArrayEquals(suffix, Files.readAllBytes(Path.of(matPrefix + suffix)),
+          Files.readAllBytes(Path.of(commandPrefix + suffix)));
+    }
+    Map<String, Long> before = files(byCommand.getParentFile());
+    Assert.assertFalse(before.toString(), before.keySet().stream().anyMatch(n -> n.contains("tmp")
+        || n.contains("lock")));
+
+    ISnapshot expected = SnapshotFactory.openSnapshot(byMat, new HashMap<>(), new VoidProgressListener());
+    try {
+      long start = System.nanoTime();
+      ISnapshot actual = SnapshotFactory.openSnapshot(byCommand, new HashMap<>(), new VoidProgressListener());
+      try {
+        System.out.printf("opened from the index files in %.2f s%n", (System.nanoTime() - start) / 1e9);
+        // Opened from the files, not parsed again: MAT marks a snapshot it reads from its index files, and a parse
+        // would have rewritten them
+        Assert.assertEquals(Boolean.TRUE, actual.getSnapshotInfo().getProperty("$reopened"));
+        Map<String, Long> after = files(byCommand.getParentFile());
+        after.remove(byCommand.getName().replace(".hprof", ".log.index"));
+        before.remove(byCommand.getName().replace(".hprof", ".log.index"));
+        Assert.assertEquals(before, after);
+        compare(expected, actual);
+      } finally {
+        SnapshotFactory.dispose(actual);
+      }
+    } finally {
+      SnapshotFactory.dispose(expected);
+    }
+  }
+
+  /** The two snapshots must give the same answers, object by object. */
+  private static void compare(ISnapshot expected, ISnapshot actual) throws SnapshotException {
+    Assert.assertEquals(expected.getSnapshotInfo().getNumberOfObjects(), actual.getSnapshotInfo().getNumberOfObjects());
+    Assert.assertEquals(expected.getSnapshotInfo().getNumberOfClasses(), actual.getSnapshotInfo().getNumberOfClasses());
+    Assert.assertEquals(expected.getSnapshotInfo().getNumberOfClassLoaders(),
+        actual.getSnapshotInfo().getNumberOfClassLoaders());
+    Assert.assertEquals(expected.getSnapshotInfo().getNumberOfGCRoots(), actual.getSnapshotInfo().getNumberOfGCRoots());
+    Assert.assertEquals(expected.getSnapshotInfo().getUsedHeapSize(), actual.getSnapshotInfo().getUsedHeapSize());
+    Assert.assertEquals(expected.getSnapshotInfo().getIdentifierSize(), actual.getSnapshotInfo().getIdentifierSize());
+    Assert.assertEquals(expected.getSnapshotInfo().getJvmInfo(), actual.getSnapshotInfo().getJvmInfo());
+    Assert.assertEquals(expected.getSnapshotInfo().getCreationDate(), actual.getSnapshotInfo().getCreationDate());
+    for (String property : new String[] {"$useCompressedOops", "$heapFormat"}) {
+      Assert.assertEquals(property, expected.getSnapshotInfo().getProperty(property),
+          actual.getSnapshotInfo().getProperty(property));
+    }
+    Assert.assertEquals(records(expected), records(actual));
+
+    for (IClass e : expected.getClasses()) {
+      IClass a = (IClass) actual.getObject(e.getObjectId());
+      String name = e.getName();
+      Assert.assertEquals(name, e.getName(), a.getName());
+      Assert.assertEquals(name, e.getObjectAddress(), a.getObjectAddress());
+      Assert.assertEquals(name, e.getNumberOfObjects(), a.getNumberOfObjects());
+      Assert.assertEquals(name, e.getHeapSizePerInstance(), a.getHeapSizePerInstance());
+      Assert.assertEquals(name, e.getClassLoaderId(), a.getClassLoaderId());
+      Assert.assertEquals(name, e.getSuperClass() == null ? -1 : e.getSuperClass().getObjectId(),
+          a.getSuperClass() == null ? -1 : a.getSuperClass().getObjectId());
+      Assert.assertArrayEquals(name, e.getObjectIds(), a.getObjectIds());
+      Assert.assertEquals(name, e.getRetainedHeapSizeOfObjects(false, false, null),
+          a.getRetainedHeapSizeOfObjects(false, false, null));
+    }
+
+    int[] roots = expected.getGCRoots();
+    Assert.assertArrayEquals(roots, actual.getGCRoots());
+    for (int root : roots) {
+      Assert.assertEquals(describe(expected.getGCRootInfo(root)), describe(actual.getGCRootInfo(root)));
+      for (GCRootInfo info : expected.getGCRootInfo(root)) {
+        if (info.getType() == GCRootInfo.Type.THREAD_OBJ) {
+          Assert.assertEquals(describe(expected.getThreadStack(root)), describe(actual.getThreadStack(root)));
+        }
+      }
+    }
+
+    for (int id = 0; id < expected.getSnapshotInfo().getNumberOfObjects(); id++) {
+      Assert.assertEquals(expected.mapIdToAddress(id), actual.mapIdToAddress(id));
+      Assert.assertEquals(expected.getClassOf(id).getObjectId(), actual.getClassOf(id).getObjectId());
+      Assert.assertEquals(expected.getHeapSize(id), actual.getHeapSize(id));
+      Assert.assertEquals(expected.getRetainedHeapSize(id), actual.getRetainedHeapSize(id));
+      Assert.assertEquals(expected.isArray(id), actual.isArray(id));
+      Assert.assertArrayEquals(expected.getOutboundReferentIds(id), actual.getOutboundReferentIds(id));
+      Assert.assertArrayEquals(expected.getInboundRefererIds(id), actual.getInboundRefererIds(id));
+      Assert.assertEquals(expected.getImmediateDominatorId(id), actual.getImmediateDominatorId(id));
+      Assert.assertArrayEquals(expected.getImmediateDominatedIds(id), actual.getImmediateDominatedIds(id));
+    }
+    Assert.assertArrayEquals(expected.getImmediateDominatedIds(-1), actual.getImmediateDominatedIds(-1));
+    for (IClass loaderClass : expected.getClassesByName("java.lang.ClassLoader", true)) {
+      for (int id : loaderClass.getObjectIds()) {
+        IObject e = expected.getObject(id);
+        IObject a = actual.getObject(id);
+        Assert.assertEquals(e.getDisplayName(), a.getDisplayName());
+      }
+    }
+  }
+
+  private static List<String> records(ISnapshot snapshot) {
+    List<String> result = new ArrayList<>();
+    Object histogram = snapshot.getSnapshotInfo().getProperty(UnreachableObjectsHistogram.class.getName());
+    if (histogram instanceof UnreachableObjectsHistogram) {
+      for (UnreachableObjectsHistogram.Record r : ((UnreachableObjectsHistogram) histogram).getRecords()) {
+        result.add(r.getClassName() + " " + r.getClassAddress() + " " + r.getObjectCount() + " "
+            + r.getShallowHeapSize());
+      }
+    }
+    return result;
+  }
+
+  private static String describe(GCRootInfo[] infos) {
+    StringBuilder sb = new StringBuilder();
+    for (GCRootInfo info : infos) {
+      sb.append(info.getObjectId()).append(' ').append(info.getObjectAddress()).append(' ').append(info.getType())
+          .append(' ').append(info.getContextId()).append(' ').append(info.getContextAddress()).append(';');
+    }
+    return sb.toString();
+  }
+
+  private static String describe(IThreadStack stack) {
+    if (stack == null) {
+      return "none";
+    }
+    StringBuilder sb = new StringBuilder();
+    for (IStackFrame frame : stack.getStackFrames()) {
+      sb.append(frame.getText()).append(' ').append(Arrays.toString(frame.getLocalObjectsIds())).append('\n');
+    }
+    return sb.toString();
+  }
+
+  @Test
+  public void existingIndexFilesAreKeptUnlessForced() throws Exception {
+    File dump = copy(sampleDump(), "existing");
+    String prefix = prefix(dump);
+    Path index = Path.of(prefix + "index");
+    Files.writeString(index, "not an index");
+
+    Run refused = parse(dump.getAbsolutePath());
+    Assert.assertEquals(1, refused.exit);
+    Assert.assertTrue(refused.err, refused.err.contains("already exist") && refused.err.contains("--force"));
+    Assert.assertEquals("not an index", Files.readString(index));
+
+    Run forced = parse("--force", dump.getAbsolutePath());
+    Assert.assertEquals(forced.err, 0, forced.exit);
+    ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
+    try {
+      Assert.assertEquals(Boolean.TRUE, snapshot.getSnapshotInfo().getProperty("$reopened"));
+      Assert.assertEquals(15540, snapshot.getSnapshotInfo().getNumberOfObjects());
+    } finally {
+      SnapshotFactory.dispose(snapshot);
+    }
+  }
+
+  @Test
+  public void gzippedDumpGoesToMatsParser() throws Exception {
+    Path dir = Files.createDirectories(directory.resolve("gzip"));
+    File gz = dir.resolve("sample.hprof.gz").toFile();
+    try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(gz.toPath()))) {
+      Files.copy(sampleDump().toPath(), out);
+    }
+    Run run = parse(gz.getAbsolutePath());
+    Assert.assertEquals(run.err, 0, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("Using MAT's own parser, because the dump is gzip-compressed"));
+    Assert.assertTrue(files(dir.toFile()).toString(), new File(dir.toFile(), "sample.index").isFile());
+  }
+
+  @Test
+  public void truncatedDumpFailsAndLeavesNoFiles() throws Exception {
+    Path dir = Files.createDirectories(directory.resolve("truncated"));
+    byte[] bytes = Files.readAllBytes(sampleDump().toPath());
+    Path dump = dir.resolve("truncated.hprof");
+    Files.write(dump, Arrays.copyOf(bytes, bytes.length - 1000));
+    Run run = parse(dump.toString());
+    Assert.assertEquals(1, run.exit);
+    Assert.assertTrue(run.err, run.err.contains("truncated"));
+    Assert.assertEquals(Map.of("truncated.hprof", dump.toFile().lastModified()), files(dir.toFile()));
+  }
+
+  @Test
+  public void otherFilesAreRejected() throws Exception {
+    Path file = Files.writeString(directory.resolve("notes.hprof"), "not a heap dump");
+    Run run = parse(file.toString());
+    Assert.assertEquals(1, run.exit);
+    Assert.assertTrue(run.err, run.err.contains("not an HPROF heap dump"));
+
+    Run missing = parse(directory.resolve("missing.hprof").toString());
+    Assert.assertEquals(1, missing.exit);
+
+    Run usage = parse();
+    Assert.assertEquals(2, usage.exit);
+    Assert.assertTrue(usage.err, usage.err.contains("usage:"));
+  }
+}

@@ -14,7 +14,8 @@ import org.junit.runners.Suite;
     McpServerTests.class,
     HeapInspectionsTests.class,
     DateFunctionsTests.class,
-    QueryCancellationTests.class
+    QueryCancellationTests.class,
+    ParseCommandTests.class
 })
 public class AllTests {
 }

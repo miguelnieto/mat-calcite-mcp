@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### New
+
+- `java -jar mat-calcite-mcp.jar --parse <dump.hprof>...` builds MAT's index files from the command line, without an
+  MCP client, two to three times faster than MAT's first open (a 2.2 GB dump of 39 million objects: 35 s instead of
+  100 s), for two to three times MAT's heap. The files hold what MAT writes, so the server and MAT open the dump
+  from them at once. The command prints each phase with its time and memory, refuses to replace existing index files without `--force`,
+  leaves no files behind when it fails, and hands gzipped dumps, multi-dump files and non-default parser preferences
+  to MAT's own parser, saying so. See [Index a large dump from the command line](README.md#index-a-large-dump-from-the-command-line).
+
 ## [0.2.0] - 2026-11-07
 
 The server grows from 23 to 41 tools: dominators and threads, the analyses of Eclipse MAT with named options instead

@@ -56,6 +56,35 @@ a list. A JSON file has no shell, so write your user and group ids in place of `
   the folder is not writable for it, opening a dump fails with `AccessDeniedException ... .lock.index`.
 - **No network:** the server needs none, so `--network none` costs nothing; see [Run it locked down](#run-it-locked-down).
 
+### Index a large dump from the command line
+
+The first open of a dump builds MAT's index files, which takes about an hour for a dump of tens of GB. `--parse`
+builds the same files from a shell, without an MCP client, two to three times faster:
+
+    java -Xmx150g -jar mat-calcite-mcp-<version>.jar --parse /path/to/dump.hprof
+
+The files go next to the dump, as when the server opens it, and every later open (by the server, or by MAT itself)
+reads them at once instead of parsing. The command prints each phase with its time and memory, then a summary, and
+exits with 0 on success, 1 if a dump failed and 2 for a usage error. It takes several dumps, and `--force` to replace
+index files that already exist; without it, it refuses to touch them.
+
+- **Heap:** give the JVM 100 to 150 bytes per object in the dump (`-Xmx`), more when objects have many
+  references: a dump of a billion objects needs 100 to 150 GB. That is two to three times what MAT's own first open
+  needs, which trades time for memory. The command says so when the heap is too small. The dump itself is mapped
+  into memory, not read into the heap.
+- **Same files as MAT:** the index files hold what MAT writes on its first open, byte for byte but for the order of
+  the entries in its cache of class retained sizes, and the command opens them with MAT before it finishes. It builds them in a hidden work directory next to the dump and moves them
+  into place only when they are complete, so a failure leaves no index files behind.
+- **When it hands over to MAT:** a gzipped dump, a file with several dumps, MAT preferences that change parsing
+  (strictness other than stop, `hprofAddClassRefs`, `methodsAsClasses`), an installed parsing enhancer, or a dump
+  with records it does not know go to MAT's own parser, which writes the same files at MAT's speed. The command
+  prints `Using MAT's own parser, because ...` when it does. A truncated dump, or one with more objects than MAT can
+  index, is an error.
+
+With Docker, run the image with the same argument:
+
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx150g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse /dumps/dump.hprof
+
 ### Run it locked down
 
 A heap dump can hold passwords, tokens and personal data, and the server needs nothing from the outside world: it
@@ -113,7 +142,8 @@ calls: find the biggest maps with `sql_query`, then ask `path_to_gc_roots` why o
 ### Files it writes
 
 - **MAT's index files:** opening a dump writes them next to it, so a dump's directory must be writable. The first
-  open of a large dump builds them, which takes a while; later opens reuse them.
+  open of a large dump builds them, which takes a while; later opens reuse them. `--parse` builds them ahead of time
+  (see [above](#index-a-large-dump-from-the-command-line)).
 - **Preferences and logs:** in `~/.mat-calcite-mcp/workspace`, or the directory given with
   `-Dosgi.instance.area=<dir>`.
 - **CSV exports:** `export_query` writes only `.csv` files, and only inside the export directory. That is the dump's
