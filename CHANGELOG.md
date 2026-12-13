@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-13
+
+The jar now carries the Rust indexer for Linux, macOS and Windows, so `--parse --rust` needs nothing else installed.
 
 ### New
 

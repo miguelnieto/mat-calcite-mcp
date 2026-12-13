@@ -45,4 +45,4 @@
 	org.eclipse.mat.parser;version='[1.17.0,1.17.1)',\
 	org.eclipse.mat.report;version='[1.17.0,1.17.1)',\
 	org.hamcrest;version='[3.0.0,3.0.1)',\
-	io.github.miguelnieto.matcalcitemcp.tests;version='[0.3.0,0.3.1)'
+	io.github.miguelnieto.matcalcitemcp.tests;version='[0.4.0,0.4.1)'
