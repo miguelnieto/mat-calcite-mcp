@@ -58,10 +58,10 @@ final class RustIndexer {
   private RustIndexer() {
   }
 
-  static FastParser.Result run(File indexer, File dump, String prefix, Progress progress)
+  static FastParser.Result run(File indexer, File dump, String prefix, Progress progress, boolean report)
       throws IOException, SnapshotException, Unsupported {
     try (Progress.Phase p = progress.phase("Rust indexer: read the dump, write the index files but the master index")) {
-      runIndexer(indexer, dump, prefix, progress);
+      runIndexer(indexer, dump, prefix, progress, report);
     }
     Path modelFile = Path.of(prefix + "rsmodel");
     Model model;
@@ -82,9 +82,12 @@ final class RustIndexer {
     return result;
   }
 
-  private static void runIndexer(File indexer, File dump, String prefix, Progress progress)
+  private static void runIndexer(File indexer, File dump, String prefix, Progress progress, boolean report)
       throws IOException, Unsupported {
-    List<String> command = List.of(indexer.getPath(), dump.getPath(), "--out", prefix, "--model");
+    List<String> command = new ArrayList<>(List.of(indexer.getPath(), dump.getPath(), "--out", prefix, "--model"));
+    if (report) {
+      command.add("--report");
+    }
     Process process;
     try {
       process = new ProcessBuilder(command).start();

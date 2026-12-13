@@ -5,6 +5,7 @@ mod matcol;
 mod huge;
 mod matindex;
 mod model;
+mod report;
 mod parse;
 
 use fail::{Fail, Res};
@@ -18,12 +19,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: hprof-indexer <dump.hprof> [--out PREFIX] [--model] [--threads N]
+const USAGE: &str = "usage: hprof-indexer <dump.hprof> [--out PREFIX] [--model] [--report] [--threads N]
 
 Writes the index files Eclipse MAT builds when it first opens an HPROF heap dump, except the master .index:
 idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
 
   --out      path prefix of the files (default: the dump's path without its extension, and a dot, as MAT)
+  --report   also write PREFIXreport.md: what MAT's System Overview and Leak Suspects reports tell, as one Markdown
+             file (see src/report.rs)
   --model    also write PREFIXrsmodel: classes, GC roots and threads, from which the Java side writes the master
              index (see src/model.rs)
   --threads  worker threads (default: all cores)
@@ -62,7 +65,7 @@ fn default_prefix(dump: &Path) -> String {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut path, mut prefix, mut with_model) = (None, None, false);
+    let (mut path, mut prefix, mut with_model, mut with_report) = (None, None, false, false);
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
@@ -80,6 +83,7 @@ fn main() {
             }
             "--out" => prefix = Some(value()),
             "--model" => with_model = true,
+            "--report" => with_report = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -96,7 +100,7 @@ fn main() {
         std::process::exit(2);
     };
     let prefix = prefix.unwrap_or_else(|| default_prefix(&path));
-    if let Err(e) = run(&path, &prefix, with_model) {
+    if let Err(e) = run(&path, &prefix, with_model, with_report) {
         eprintln!("{e}");
         std::process::exit(match e {
             Fail::Unsupported(_) => 3,
@@ -105,7 +109,7 @@ fn main() {
     }
 }
 
-fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
+fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()> {
     let start = Instant::now();
     let mut last = start;
     sample_anon();
@@ -150,8 +154,11 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
 
     std::thread::scope(|s| -> Res<()> {
         // Files that need nothing more, while the inbound references and dominators are computed
+        // the report names objects by address: then they are kept
+        let Located { addrs, position } = located;
+        let addrs = Arc::new(addrs);
+        let report_addrs = with_report.then(|| Arc::clone(&addrs));
         let early = s.spawn(move || -> std::io::Result<()> {
-            let Located { addrs, position } = located;
             matindex::write_long_index(&file("idx.index"), n, |i| addrs[i as usize] as i64)?;
             drop(addrs);
             matindex::write_long_index(&file("o2hprof.index"), n, |i| position[i as usize] as i64)?;
@@ -197,17 +204,39 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
         matindex::write_int_index(&file("domIn.index"), n, |i| dom_in[i as usize])?;
         drop(dom_in);
         matindex::write_array_1n(&file("domOut.index"), out_body.len() as u64, |p| out_body[p as usize], n + 1, |j| out_header[j as usize] as u64)?;
-        drop(out_body);
-        drop(out_header);
+        // the report walks the dominator tree
+        let (out_body, out_header) = if with_report { (out_body, out_header) } else { (Vec::new(), Vec::new()) };
         matindex::write_long_index(&file("o2ret.index"), n, |i| retained[i as usize])?;
-        if let (Some(old_ids), Some(class_keys)) = (&old_ids, &class_keys) {
+        let class_retained: Option<HashMap<u32, i64>> = (with_model || with_report).then(|| {
             let mut classes: Vec<u32> = model.classes.iter().map(|c| r.new_id[c.id as usize]).filter(|&c| c != u32::MAX).collect();
             classes.sort_unstable();
             let jlc = r.new_id[model.classes[model.java_lang_class].id as usize];
             let sizes = analysis::class_retained(r, &idom, &retained, &classes, jlc);
             phase("retained size of each class's instances");
-            let class_retained: HashMap<u32, i64> = classes.into_iter().zip(sizes).collect();
-            model::write(&file("rsmodel"), dump, model, old_ids, r, class_keys, &class_retained)?;
+            classes.into_iter().zip(sizes).collect()
+        });
+        if let (Some(old_ids), Some(class_keys), Some(class_retained)) = (&old_ids, &class_keys, &class_retained) {
+            model::write(&file("rsmodel"), dump, model, old_ids, r, class_keys, class_retained)?;
+        }
+        if let (Some(addrs), Some(class_retained)) = (&report_addrs, &class_retained) {
+            let dump_name = path.file_name().map_or_else(|| path.to_string_lossy(), |f| f.to_string_lossy());
+            report::write(
+                &file("report.md"),
+                &report::Input {
+                    dump_name: &dump_name,
+                    dump,
+                    model,
+                    r,
+                    addrs,
+                    retained: &retained,
+                    idom: &idom,
+                    out_body: &out_body,
+                    out_header: &out_header,
+                    class_retained,
+                    gc_roots: root_ids.len(),
+                },
+            )?;
+            phase("heap report");
         }
         drop(idom);
         early.join().unwrap()?;

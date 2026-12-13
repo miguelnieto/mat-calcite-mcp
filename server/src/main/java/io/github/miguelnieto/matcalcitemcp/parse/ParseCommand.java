@@ -39,7 +39,7 @@ public final class ParseCommand {
   public static final String OPTION = "--parse";
 
   private static final String USAGE = String.join(System.lineSeparator(),
-      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer>] <heap dump>...",
+      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer> [--report]] <heap dump>...",
       "",
       "Builds the index files Eclipse MAT needs for each heap dump (HPROF), next to the dump, so that the MCP",
       "server opens the dump without parsing it.",
@@ -47,12 +47,17 @@ public final class ParseCommand {
       "  --force   replace index files that already exist",
       "  --rust    (experimental) read the dump with the Rust indexer of indexer-rs at this path, which",
       "            writes the same files faster; dumps it does not handle go to the Java parser",
+      "  --report  (experimental, with --rust) also write <dump>.report.md: what MAT's System Overview and Leak",
+      "            Suspects reports tell, as one Markdown file",
       "",
       "Give the JVM enough heap for the dump, up to 150 bytes per object (-Xmx).");
 
   // MAT's SnapshotFactoryImpl.deleteIndexFiles: the files of a parse, after the prefix
   private static final Pattern INDEX_FILE = Pattern.compile("([A-Za-z0-9]{1,20}\\.)?index|threads"
       + "|inbound\\.index\\.([0-9]+\\.){1,2}log");
+
+  /** The heap report the Rust indexer writes with --report, after the prefix. */
+  static final String REPORT = "report.md";
 
   private final PrintStream out;
   private final PrintStream err;
@@ -80,6 +85,7 @@ public final class ParseCommand {
   private int run(String[] args) {
     boolean force = false;
     File rust = null;
+    boolean report = false;
     List<File> dumps = new ArrayList<>();
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
@@ -96,6 +102,8 @@ public final class ParseCommand {
           err.println("cannot run the Rust indexer " + rust);
           return 2;
         }
+      } else if ("--report".equals(a)) {
+        report = true;
       } else if ("--help".equals(a) || "-h".equals(a)) {
         out.println(USAGE);
         return 0;
@@ -111,10 +119,14 @@ public final class ParseCommand {
       err.println(USAGE);
       return 2;
     }
+    if (report && rust == null) {
+      err.println("--report needs --rust: the report is written by the Rust indexer");
+      return 2;
+    }
     int exit = 0;
     for (File dump : dumps) {
       try {
-        parse(dump, force, rust);
+        parse(dump, force, rust, report);
       } catch (Failure e) {
         err.println("error: " + dump + ": " + e.getMessage());
         exit = 1;
@@ -172,7 +184,7 @@ public final class ParseCommand {
     return result;
   }
 
-  private void parse(File dump, boolean force, File rust) throws Exception {
+  private void parse(File dump, boolean force, File rust, boolean report) throws Exception {
     if (!dump.isFile()) {
       throw new Failure("no such file");
     }
@@ -198,7 +210,7 @@ public final class ParseCommand {
         if (rust != null) {
           try {
             inWorkDirectory(dump, prefix, progress, force,
-                workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress));
+                workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress, report));
             return;
           } catch (RustIndexer.Unsupported e) {
             out.println("Using the Java parser, because the Rust indexer does not handle the dump: " + e.getMessage());
@@ -280,6 +292,12 @@ public final class ParseCommand {
           }
         }
         throw new Failure("MAT cannot open the dump from the index files written, which were deleted: " + e, e);
+      }
+      Path report = work.resolve(fragment + REPORT);
+      if (Files.exists(report)) {
+        Path target = directory.toPath().resolve(fragment + REPORT);
+        Files.move(report, target, StandardCopyOption.REPLACE_EXISTING);
+        out.println("Report: " + target);
       }
       out.printf(Locale.ROOT, "Indexed %s in %.1f s (peak RSS %s): %,d objects, %,d classes, %,d GC roots, "
           + "%,d bytes used heap; %,d unreachable objects (%,d bytes) removed%n", dump, progress.elapsedSeconds(),

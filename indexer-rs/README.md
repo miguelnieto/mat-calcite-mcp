@@ -21,7 +21,7 @@ Java `--parse`.
 
 On its own:
 
-    ./target/release/hprof-indexer /path/to/dump.hprof [--out PREFIX] [--model] [--threads N]
+    ./target/release/hprof-indexer /path/to/dump.hprof [--out PREFIX] [--model] [--report] [--threads N]
 
 The files go next to the dump, with MAT's names, unless `--out` gives another prefix. It prints each phase with its
 time and memory. Exit status: 0 done, 1 error, 2 usage. Status 3 means a dump this program does not handle but MAT's
@@ -124,6 +124,34 @@ The order of the depth-first search does not matter: the dominator tree is the s
 (checked with a search that visits references in the opposite order).
 
 What a 60 GB dump shows is still open: see [Larger dumps](#larger-dumps).
+
+## Heap report (`--report`)
+
+`--report` (also `--parse --rust <indexer> --report` in the server) writes `<dump>.report.md`: what MAT's System
+Overview and Leak Suspects reports tell, as one Markdown file meant for a language model as much as for a person, with
+tables of numbers instead of charts and every object named by class and address, which the MCP server's tools take.
+It is computed from what the indexer has in memory at the end (dominator tree, retained sizes, classes, GC roots,
+stacks), with MAT's rules, so the numbers are MAT's:
+
+- overview: sizes, counts, dump date, unreachable objects removed
+- leak suspects (`find_leaks` at 10%, as the Leak Suspects report runs it): single objects with their accumulation
+  point (the chain down to it, what it holds), and classes whose instances at the top of the dominator tree retain
+  more than 10%; for each, what the retained memory is made of by class
+- top consumers (`top_consumers` at 1%): biggest objects, classes, class loaders, packages
+- class histogram by MAT's approximate retained size
+- threads by retained size, with the stacks of the biggest and the locals of each frame
+
+It takes under a second on the 40 M-object dumps (0.8 s orderly40m, 0.7 s random28m; plus 2–3.6 s for the classes'
+retained sizes, which `--model` computes anyway), and does not raise the peak memory. A server test checks its
+suspects and biggest objects against MAT's snapshot of the sample dump.
+
+Planned, in this order:
+
+1. read field values from the dump: thread names, system properties, class loader names (strings as JDK 8 `char[]`
+   and JDK 9+ `byte[]` with a coder)
+2. the shortest path from a GC root to each suspect, without weak and soft references, as MAT's report shows it; and
+   for a class suspect, MAT's common path to the instances and its accumulation point
+3. compare with MAT's report on large dumps and time MAT's report runs
 
 ## MAT rules it reproduces
 

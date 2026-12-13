@@ -850,6 +850,23 @@ pub fn objects(dump: &Dump, m: &Model, data: &[u8], phase: &mut dyn FnMut(&str))
 // ------------------------------------------------------------------------------------------------- threads file
 
 /// The `threads` file `Pass1Parser.dumpThreads` writes, or None when it writes none.
+/// A stack frame as MAT's threads file writes it, after "at ": class.method signature (source:line).
+pub fn frame_text(dump: &Dump, id: u64) -> Option<String> {
+    let f = dump.frames.get(&id)?;
+    let class = match dump.class_serial2id.get(&f.class_serial) {
+        None => "<UNKNOWN CLASS>".to_string(),
+        Some(c) => dump.class2name.get(c).cloned().unwrap_or_else(|| "null".to_string()),
+    };
+    let location = match f.line {
+        l if l > 0 => format!("{}:{l}", f.source),
+        0 | -1 => f.source.clone(),
+        -2 => format!("{}(Compiled Code)", f.source),
+        -3 => format!("{}(Native Method)", f.source),
+        _ => String::new(),
+    };
+    Some(format!("{class}.{}{} ({location})", f.method, f.signature))
+}
+
 pub fn threads_file(dump: &Dump, m: &Model) -> Option<Vec<u8>> {
     if dump.traces.len() <= 1 {
         return None;
@@ -859,19 +876,8 @@ pub fn threads_file(dump: &Dump, m: &Model) -> Option<Vec<u8>> {
         let Some(&tid) = m.thread2id.get(&trace.thread_serial) else { continue };
         s.push_str(&format!("Thread 0x{tid:x}\n"));
         for id in &trace.frames {
-            let Some(f) = dump.frames.get(id) else { continue };
-            let class = match dump.class_serial2id.get(&f.class_serial) {
-                None => "<UNKNOWN CLASS>".to_string(),
-                Some(c) => dump.class2name.get(c).cloned().unwrap_or_else(|| "null".to_string()),
-            };
-            let location = match f.line {
-                l if l > 0 => format!("{}:{l}", f.source),
-                0 | -1 => f.source.clone(),
-                -2 => format!("{}(Compiled Code)", f.source),
-                -3 => format!("{}(Native Method)", f.source),
-                _ => String::new(),
-            };
-            s.push_str(&format!("  at {class}.{}{} ({location})\r\n", f.method, f.signature));
+            let Some(frame) = frame_text(dump, *id) else { continue };
+            s.push_str(&format!("  at {frame}\r\n"));
         }
         s.push('\n');
         s.push_str("  locals:\n");

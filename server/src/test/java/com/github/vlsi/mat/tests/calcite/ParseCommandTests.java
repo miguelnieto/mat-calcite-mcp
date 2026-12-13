@@ -36,6 +36,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
@@ -138,6 +139,94 @@ public class ParseCommandTests {
   @Test
   public void sampleDumpGetsTheIndexesMatBuildsWithTheRustIndexer() throws Exception {
     compareWithMat(sampleDump(), "--rust", rustIndexer());
+  }
+
+  /**
+   * The report of --report has MAT's leak suspects (find_leaks as the Leak Suspects report runs it, at 10% of the
+   * heap) and biggest objects (top_consumers, over 1%), with the retained sizes of MAT's snapshot.
+   */
+  @Test
+  public void rustIndexerWritesAReportWithMatsSuspectsAndBiggestObjects() throws Exception {
+    String rust = rustIndexer();
+    File dump = copy(sampleDump(), "report");
+    Run usage = parse("--report", dump.getAbsolutePath());
+    Assert.assertEquals(usage.err, 2, usage.exit);
+    Assert.assertTrue(usage.err, usage.err.contains("--report needs --rust"));
+    Run run = parse("--rust", rust, "--report", dump.getAbsolutePath());
+    Assert.assertEquals(run.out + run.err, 0, run.exit);
+    Path reportFile = Path.of(prefix(dump) + "report.md");
+    Assert.assertTrue(run.out, run.out.contains("Report: " + reportFile));
+    String report = Files.readString(reportFile);
+    for (String section : List.of("## Overview", "## Leak suspects", "## Top consumers", "## Class histogram",
+        "## Threads")) {
+      Assert.assertTrue(section, report.contains("\n" + section + "\n"));
+    }
+    ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
+    try {
+      long heap = snapshot.getSnapshotInfo().getUsedHeapSize();
+      Assert.assertTrue(report, report.contains("| Used heap (reachable objects) | " + bytes(heap)));
+      int[] top = snapshot.getImmediateDominatedIds(-1);
+      int k = 0;
+      int rank = 1;
+      for (; k < top.length && snapshot.getRetainedHeapSize(top[k]) > heap * 10 / 100; k++, rank++) {
+        String suspect = "### Suspect " + rank + ": one instance retains "
+            + bytes(snapshot.getRetainedHeapSize(top[k]));
+        Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
+        Assert.assertTrue(report, report.contains("- Object: " + label(snapshot, top[k])));
+      }
+      Assert.assertTrue("the sample has single-object suspects", k > 0);
+      Map<String, long[]> groups = new TreeMap<>();
+      for (int i = k; i < top.length; i++) {
+        long[] g = groups.computeIfAbsent(snapshot.getClassOf(top[i]).getName(), c -> new long[2]);
+        g[0]++;
+        g[1] += snapshot.getRetainedHeapSize(top[i]);
+      }
+      int classSuspects = 0;
+      for (Map.Entry<String, long[]> g : groups.entrySet()) {
+        if (g.getValue()[1] > heap * 10 / 100) {
+          classSuspects++;
+          String suspect = String.format(Locale.ROOT, ": %,d instances of `%s` retain %s", g.getValue()[0],
+              g.getKey(), bytes(g.getValue()[1]));
+          Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
+        }
+      }
+      Assert.assertEquals(report, rank - 1 + classSuspects, report.split("\n### Suspect ", -1).length - 1);
+      for (int x : top) {
+        long retained = snapshot.getRetainedHeapSize(x);
+        if (retained <= heap / 100) {
+          break;
+        }
+        String row = "| " + label(snapshot, x) + " | " + bytes(snapshot.getHeapSize(x)) + " | " + bytes(retained)
+            + " |";
+        Assert.assertTrue(row + "\n" + report, report.contains(row));
+      }
+    } finally {
+      SnapshotFactory.dispose(snapshot);
+    }
+  }
+
+  /** Bytes as the report writes them: "1,234 B", and above 1 KiB the binary unit too. */
+  private static String bytes(long b) {
+    String s = String.format(Locale.ROOT, "%,d B", b);
+    String[] units = {"KiB", "MiB", "GiB", "TiB"};
+    double v = b;
+    String unit = null;
+    for (String u : units) {
+      if (Math.abs(v) < 1024) {
+        break;
+      }
+      v /= 1024;
+      unit = u;
+    }
+    return unit == null ? s : String.format(Locale.ROOT, "%s (%.1f %s)", s, v, unit);
+  }
+
+  /** An object as the report names it. */
+  private static String label(ISnapshot snapshot, int id) throws SnapshotException {
+    IObject o = snapshot.getObject(id);
+    String address = "0x" + Long.toHexString(o.getObjectAddress());
+    return o instanceof IClass c ? "class `" + c.getName() + "` @ " + address
+        : "`" + o.getClazz().getName() + "` @ " + address;
   }
 
   @Test

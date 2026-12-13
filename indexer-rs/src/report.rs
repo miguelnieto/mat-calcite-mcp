@@ -1,0 +1,781 @@
+//! The heap report (`<prefix>report.md`): what MAT's System Overview and Leak Suspects reports tell, as one Markdown
+//! file for a reader that is a language model as much as a person: tables of raw numbers rather than charts, every
+//! object with its class and address (which the MCP server's tools take), and the rules each section follows.
+//!
+//! It is computed at the end of indexing, from what is in memory then: the dominator tree, the retained sizes, the
+//! classes and the GC roots. The numbers follow MAT's rules (`FindLeaksQuery`, `TopConsumers2Query`, the histogram
+//! with MAT's approximate retained sizes), so they are the ones MAT's reports give.
+
+use crate::analysis::Reachable;
+use crate::matcol::expand_size;
+use crate::parse::{frame_text, Dump, Model};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// `LeakHunterQuery.threshold_percent`: a suspect retains more than this share of the heap.
+const SUSPECT_PERCENT: i64 = 10;
+/// `FindLeaksQuery.big_drop_ratio`: the accumulation point is where the biggest child retains less than this share.
+const BIG_DROP: f64 = 0.7;
+/// `FindLeaksQuery.MAX_DEPTH`
+const MAX_DEPTH: usize = 1000;
+/// `TopConsumers2Query.thresholdPercent`
+const CONSUMER_PERCENT: i64 = 1;
+const COMPOSITION_ROWS: usize = 10;
+const HISTOGRAM_ROWS: usize = 50;
+const BIGGEST_INSTANCES: usize = 5;
+const DOMINATED_ROWS: usize = 5;
+const CHAIN_ENDS: usize = 15;
+const THREAD_ROWS: usize = 100;
+const THREAD_DETAILS: usize = 10;
+const MAX_FRAMES: usize = 50;
+const LOCALS_PER_FRAME: usize = 5;
+
+pub struct Input<'a, 'd> {
+    pub dump_name: &'a str,
+    pub dump: &'a Dump<'d>,
+    pub model: &'a Model,
+    pub r: &'a Reachable,
+    /// By object id.
+    pub addrs: &'a [u64],
+    pub retained: &'a [i64],
+    /// Immediate dominator of each preorder number (`r.vertex`).
+    pub idom: &'a [u32],
+    pub out_body: &'a [i32],
+    pub out_header: &'a [u32],
+    /// MAT's approximate retained size of each class's instances, by class id.
+    pub class_retained: &'a HashMap<u32, i64>,
+    pub gc_roots: usize,
+}
+
+/// What every section needs.
+struct Ctx<'a, 'd> {
+    i: &'a Input<'a, 'd>,
+    /// Class id to index in `model.classes`, reachable classes only.
+    class_idx: HashMap<u32, usize>,
+    /// Ids of the class loaders: those of the classes.
+    loaders: HashSet<u32>,
+    /// Instances and their shallow size, by class id.
+    per_class: HashMap<u32, (u64, i64)>,
+    total: i64,
+}
+
+impl Ctx<'_, '_> {
+    fn children(&self, x: Option<u32>) -> &[i32] {
+        let j = x.map_or(0, |x| x as usize + 1);
+        let h = self.i.out_header[j] as usize;
+        &self.i.out_body[h + 1..h + 1 + self.i.out_body[h] as usize]
+    }
+
+    fn id_of(&self, addr: u64) -> Option<u32> {
+        self.i.addrs.binary_search(&addr).ok().map(|k| k as u32)
+    }
+
+    fn class_name(&self, class_id: u32) -> &str {
+        self.class_idx.get(&class_id).map_or("?", |&k| self.i.model.classes[k].name.as_str())
+    }
+
+    fn is_class(&self, id: u32) -> bool {
+        self.class_idx.contains_key(&id)
+    }
+
+    /// An object as the report names it: its class and address, or the class it is.
+    fn obj(&self, id: u32) -> String {
+        let addr = self.i.addrs[id as usize];
+        if self.is_class(id) {
+            format!("class `{}` @ 0x{addr:x}", self.class_name(id))
+        } else if addr == 0 {
+            "`<system class loader>` @ 0x0".to_string()
+        } else {
+            format!("`{}` @ 0x{addr:x}", self.class_name(self.i.r.class_of[id as usize]))
+        }
+    }
+
+    fn shallow(&self, id: u32) -> i64 {
+        expand_size(self.i.r.size[id as usize])
+    }
+
+    fn retained(&self, id: u32) -> i64 {
+        self.i.retained[id as usize]
+    }
+
+    fn loader_of_class(&self, class_id: u32) -> u32 {
+        self.class_idx.get(&class_id).and_then(|&k| self.id_of(self.i.model.classes[k].loader)).unwrap_or(0)
+    }
+
+    /// `TopConsumers2Query`: a class counts under its loader, a class loader under itself, any other object under its
+    /// class's loader.
+    fn loader_of_object(&self, id: u32) -> u32 {
+        if self.is_class(id) {
+            self.loader_of_class(id)
+        } else if self.loaders.contains(&id) {
+            id
+        } else {
+            self.loader_of_class(self.i.r.class_of[id as usize])
+        }
+    }
+
+    fn pct(&self, b: i64) -> String {
+        if self.total == 0 {
+            return "0%".to_string();
+        }
+        format!("{:.1}%", b as f64 * 100.0 / self.total as f64)
+    }
+}
+
+/// Bytes with thousands separators and in binary units: "1,234,567 (1.2 MiB)".
+fn bytes(b: i64) -> String {
+    let units = ["KiB", "MiB", "GiB", "TiB"];
+    let mut v = b as f64;
+    let mut unit = "";
+    for u in units {
+        if v.abs() < 1024.0 {
+            break;
+        }
+        v /= 1024.0;
+        unit = u;
+    }
+    if unit.is_empty() {
+        format!("{} B", thousands(b))
+    } else {
+        format!("{} B ({v:.1} {unit})", thousands(b))
+    }
+}
+
+fn thousands(n: impl Into<i128>) -> String {
+    let n: i128 = n.into();
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (k, c) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+/// The package of a class name: the element's for an array, none for a primitive array or a class without one.
+fn package(name: &str) -> &str {
+    let element = name.trim_end_matches("[]");
+    element.rfind('.').map_or("", |k| &element[..k])
+}
+
+/// A cell of a Markdown table: no pipes or line breaks.
+fn cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
+}
+
+pub fn write(path: &std::path::Path, i: &Input) -> std::io::Result<()> {
+    let r = i.r;
+    let class_idx: HashMap<u32, usize> = i
+        .model
+        .classes
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| {
+            let id = r.new_id[c.id as usize];
+            (id != u32::MAX).then_some((id, k))
+        })
+        .collect();
+    let mut per_class: HashMap<u32, (u64, i64)> = (0..r.n)
+        .into_par_iter()
+        .fold(HashMap::new, |mut acc: HashMap<u32, (u64, i64)>, k| {
+            let e = acc.entry(r.class_of[k]).or_default();
+            e.0 += 1;
+            e.1 += expand_size(r.size[k]);
+            acc
+        })
+        .reduce(HashMap::new, merge_counts);
+    for &(class_old, delta) in &r.huge {
+        let c = r.new_id[class_old as usize];
+        if c != u32::MAX {
+            per_class.entry(c).or_default().1 += delta;
+        }
+    }
+    let total: i64 = per_class.values().map(|v| v.1).sum();
+    let mut ctx = Ctx { i, class_idx, loaders: HashSet::new(), per_class, total };
+    ctx.loaders = ctx.class_idx.keys().map(|&c| ctx.loader_of_class(c)).collect();
+
+    let mut out = String::new();
+    header(&ctx, &mut out);
+    overview(&ctx, &mut out);
+    suspects(&ctx, &mut out);
+    top_consumers(&ctx, &mut out);
+    histogram(&ctx, &mut out);
+    threads(&ctx, &mut out);
+    std::fs::write(path, out)
+}
+
+fn merge_counts(mut a: HashMap<u32, (u64, i64)>, b: HashMap<u32, (u64, i64)>) -> HashMap<u32, (u64, i64)> {
+    for (k, (c, s)) in b {
+        let e = a.entry(k).or_default();
+        e.0 += c;
+        e.1 += s;
+    }
+    a
+}
+
+fn header(c: &Ctx, out: &mut String) {
+    let _ = writeln!(out, "# Heap dump report: {}\n", c.i.dump_name);
+    let _ = writeln!(
+        out,
+        "What Eclipse MAT's System Overview and Leak Suspects reports tell, computed by hprof-indexer with MAT's rules.\n\n\
+         How to read it:\n\n\
+         - *Shallow* size: the object's own memory. *Retained* size: what would be freed if the object were collected, \
+         i.e. the objects it alone keeps alive (those it dominates), itself included. Percentages are of the used heap.\n\
+         - Only objects reachable from GC roots count, as in MAT; unreachable ones were removed (see Overview).\n\
+         - Objects are named by class and address: `java.util.HashMap` @ 0x7f3a2c18. The MCP server's tools take these \
+         addresses (path_to_gc_roots, object details, immediate_dominators...).\n\
+         - The *dominator tree*: an object's parent is the one through which every path from the GC roots to it goes. \
+         An object at its top level is held by GC roots, or by several objects none of which dominates it.\n"
+    );
+}
+
+fn overview(c: &Ctx, out: &mut String) {
+    let i = c.i;
+    let m = i.model;
+    let (removed, removed_bytes) = i.r.unreachable.as_ref().map_or((0u64, 0i64), |recs| {
+        recs.iter().fold((0, 0), |(n, b), &(_, count, size)| (n + count as u64, b + size))
+    });
+    let created = i.dump.creation_ms;
+    let _ = writeln!(out, "## Overview\n");
+    let _ = writeln!(out, "| | |\n|---|---|");
+    let _ = writeln!(out, "| Dump file | {} |", cell(i.dump_name));
+    let _ = writeln!(out, "| File size | {} |", bytes(i.dump.file_len as i64));
+    let _ = writeln!(out, "| Format | HPROF, {} |", i.dump.version);
+    let _ = writeln!(out, "| Dump written | {} (UTC) |", utc(created));
+    let _ = writeln!(out, "| Identifier size | {} bytes |", m.id_size);
+    let _ = writeln!(out, "| Compressed references | {} |", if m.ref_size == 4 && m.id_size == 8 { "yes" } else { "no" });
+    let _ = writeln!(out, "| Used heap (reachable objects) | {} |", bytes(c.total));
+    let _ = writeln!(out, "| Objects (reachable) | {} |", thousands(i.r.n as u64));
+    let _ = writeln!(out, "| Unreachable objects removed | {} using {} |", thousands(removed), bytes(removed_bytes));
+    let _ = writeln!(out, "| Classes | {} |", thousands(c.class_idx.len() as u64));
+    let _ = writeln!(out, "| Class loaders | {} |", thousands(c.loaders.len() as u64));
+    let _ = writeln!(out, "| GC roots (objects) | {} |", thousands(i.gc_roots as u64));
+    let _ = writeln!(out, "| Threads with a stack | {} |\n", thousands(i.dump.traces.len().saturating_sub(1) as u64));
+}
+
+/// Milliseconds since the epoch as "YYYY-MM-DD HH:MM:SS".
+fn utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // civil from days (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// A leak suspect: one big object, or the instances of a class among the top of the dominator tree.
+enum Suspect {
+    Single { id: u32, accumulation: Option<u32>, chain: Vec<u32> },
+    Group { class: u32, instances: Vec<u32>, retained: i64 },
+}
+
+/// `FindLeaksQuery.findAccumulationPoint`: down the biggest child while it retains at least `BIG_DROP` of its parent.
+/// Returns the point and the chain from the object down to it.
+fn accumulation_point(c: &Ctx, id: u32) -> (Option<u32>, Vec<u32>) {
+    let mut chain = vec![id];
+    let mut dominator = id;
+    let mut dominator_retained = c.retained(id) as f64;
+    let mut depth = 0;
+    loop {
+        let dominated = c.children(Some(dominator));
+        if dominated.is_empty() {
+            return (Some(dominator), chain);
+        }
+        if depth >= MAX_DEPTH {
+            return (None, chain);
+        }
+        let first = dominated[0] as u32;
+        let first_retained = c.retained(first) as f64;
+        if first_retained / dominator_retained < BIG_DROP {
+            return (Some(dominator), chain);
+        }
+        dominator = first;
+        dominator_retained = first_retained;
+        chain.push(first);
+        depth += 1;
+    }
+}
+
+fn suspects(c: &Ctx, out: &mut String) {
+    let threshold = SUSPECT_PERCENT * c.total / 100;
+    let top = c.children(None);
+    let _ = writeln!(out, "## Leak suspects\n");
+    let _ = writeln!(
+        out,
+        "MAT's rules (`find_leaks` as the Leak Suspects report runs it): a suspect is an object at the top of the \
+         dominator tree that retains more than {SUSPECT_PERCENT}% of the used heap ({}), or, among the other objects \
+         at the top, the instances of a class that together retain more than that. The *accumulation point* is where \
+         the memory gathers: going down from the suspect through the biggest dominated object, the last one before \
+         that object retains less than {:.0}% of its parent.\n",
+        bytes(threshold),
+        BIG_DROP * 100.0
+    );
+    let mut list: Vec<Suspect> = Vec::new();
+    let mut k = 0;
+    while k < top.len() && c.retained(top[k] as u32) > threshold {
+        let id = top[k] as u32;
+        let (accumulation, chain) = accumulation_point(c, id);
+        list.push(Suspect::Single { id, accumulation, chain });
+        k += 1;
+    }
+    let mut groups: HashMap<u32, (Vec<u32>, i64)> = HashMap::new();
+    for &x in &top[k..] {
+        let x = x as u32;
+        let g = groups.entry(c.i.r.class_of[x as usize]).or_default();
+        g.0.push(x);
+        g.1 += c.retained(x);
+    }
+    let mut groups: Vec<(u32, Vec<u32>, i64)> =
+        groups.into_iter().filter(|(_, (_, ret))| *ret > threshold).map(|(cl, (ids, ret))| (cl, ids, ret)).collect();
+    groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    for (class, instances, retained) in groups {
+        list.push(Suspect::Group { class, instances, retained });
+    }
+    if list.is_empty() {
+        let _ = writeln!(
+            out,
+            "No suspect: no object or class at the top of the dominator tree retains more than {SUSPECT_PERCENT}% of \
+             the used heap. The biggest are under Top consumers.\n"
+        );
+        return;
+    }
+    let compositions = compositions(c, &list);
+    for (n, s) in list.iter().enumerate() {
+        match s {
+            Suspect::Single { id, accumulation, chain } => {
+                let id = *id;
+                let _ = writeln!(
+                    out,
+                    "### Suspect {}: one instance retains {} ({})\n",
+                    n + 1,
+                    bytes(c.retained(id)),
+                    c.pct(c.retained(id))
+                );
+                let _ = writeln!(out, "- Object: {}", c.obj(id));
+                let _ = writeln!(out, "- Shallow size: {}", bytes(c.shallow(id)));
+                match accumulation {
+                    Some(a) if *a == id => {
+                        let _ = writeln!(out, "- Accumulation point: the object itself");
+                    }
+                    Some(a) => {
+                        let _ = writeln!(
+                            out,
+                            "- Accumulation point: {}, retaining {} ({}), {} levels down the dominator tree",
+                            c.obj(*a),
+                            bytes(c.retained(*a)),
+                            c.pct(c.retained(*a)),
+                            chain.len() - 1
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(out, "- Accumulation point: none found within {MAX_DEPTH} levels");
+                    }
+                }
+                if chain.len() > 2 {
+                    let _ = writeln!(out, "\nFrom the suspect down to the accumulation point, each dominating the next:\n");
+                    chain_list(c, chain, out);
+                }
+                let at = accumulation.unwrap_or(id);
+                dominated(c, at, out);
+                composition(c, &compositions[n], c.retained(id), "the suspect", out);
+            }
+            Suspect::Group { class, instances, retained } => {
+                let _ = writeln!(
+                    out,
+                    "### Suspect {}: {} instances of `{}` retain {} ({})\n",
+                    n + 1,
+                    thousands(instances.len() as u64),
+                    c.class_name(*class),
+                    bytes(*retained),
+                    c.pct(*retained)
+                );
+                let _ = writeln!(
+                    out,
+                    "Each is at the top of the dominator tree: held by GC roots or by several objects. The biggest:\n"
+                );
+                let _ = writeln!(out, "| Object | Retained | Share |\n|---|---|---|");
+                for &x in instances.iter().take(BIGGEST_INSTANCES) {
+                    let _ = writeln!(out, "| {} | {} | {} |", cell(&c.obj(x)), bytes(c.retained(x)), c.pct(c.retained(x)));
+                }
+                out.push('\n');
+                composition(c, &compositions[n], *retained, "these instances", out);
+            }
+        }
+    }
+}
+
+fn chain_list(c: &Ctx, chain: &[u32], out: &mut String) {
+    let row = |x: u32, out: &mut String| {
+        let _ = writeln!(out, "1. {} retains {} ({})", c.obj(x), bytes(c.retained(x)), c.pct(c.retained(x)));
+    };
+    if chain.len() <= 2 * CHAIN_ENDS {
+        for &x in chain {
+            row(x, out);
+        }
+    } else {
+        for &x in &chain[..CHAIN_ENDS] {
+            row(x, out);
+        }
+        let _ = writeln!(out, "1. ... {} more levels ...", chain.len() - 2 * CHAIN_ENDS);
+        for &x in &chain[chain.len() - CHAIN_ENDS..] {
+            row(x, out);
+        }
+    }
+    out.push('\n');
+}
+
+/// Ends the text so far with one empty line.
+fn blank_line(out: &mut String) {
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+}
+
+/// The biggest objects that an object dominates directly.
+fn dominated(c: &Ctx, at: u32, out: &mut String) {
+    let kids = c.children(Some(at));
+    if kids.is_empty() {
+        blank_line(out);
+        return;
+    }
+    blank_line(out);
+    let _ = writeln!(
+        out,
+        "What the accumulation point holds: it directly dominates {} objects; the biggest:\n",
+        thousands(kids.len() as u64)
+    );
+    let _ = writeln!(out, "| Object | Retained | Share |\n|---|---|---|");
+    for &x in kids.iter().take(DOMINATED_ROWS) {
+        let x = x as u32;
+        let _ = writeln!(out, "| {} | {} | {} |", cell(&c.obj(x)), bytes(c.retained(x)), c.pct(c.retained(x)));
+    }
+    out.push('\n');
+}
+
+/// The classes of what each suspect retains (its subtrees of the dominator tree), by shallow size: in one pass over
+/// the objects in preorder, each object belongs to its nearest marked ancestor, a suspect, an accumulation point or
+/// an instance of a group suspect, whose counts the suspect's adds up.
+fn compositions(c: &Ctx, list: &[Suspect]) -> Vec<HashMap<u32, (u64, i64)>> {
+    let r = c.i.r;
+    // owners: per suspect, its own and (for a single object) its accumulation point's
+    let mut marks: HashMap<u32, u16> = HashMap::new();
+    let mut owner_of_suspect: Vec<Vec<u16>> = Vec::new();
+    let mut next = 0u16;
+    for s in list {
+        let mut owners = Vec::new();
+        match s {
+            Suspect::Single { id, accumulation, .. } => {
+                marks.insert(*id, next);
+                owners.push(next);
+                next += 1;
+                if let Some(a) = accumulation.filter(|a| a != id) {
+                    marks.insert(a, next);
+                    owners.push(next);
+                    next += 1;
+                }
+            }
+            Suspect::Group { instances, .. } => {
+                for &x in instances {
+                    marks.insert(x, next);
+                }
+                owners.push(next);
+                next += 1;
+            }
+        }
+        owner_of_suspect.push(owners);
+    }
+    let mut marked = vec![0u64; r.n.div_ceil(64)];
+    for &x in marks.keys() {
+        marked[x as usize / 64] |= 1 << (x % 64);
+    }
+    let n = r.n;
+    let mut owner = vec![u16::MAX; n + 1];
+    for w in 1..=n {
+        let x = r.vertex[w];
+        owner[w] = if marked[x as usize / 64] & (1 << (x % 64)) != 0 { marks[&x] } else { owner[c.i.idom[w] as usize] };
+    }
+    let per_owner: HashMap<(u16, u32), (u64, i64)> = (1..n + 1)
+        .into_par_iter()
+        .with_min_len(1 << 14)
+        .fold(HashMap::new, |mut acc: HashMap<(u16, u32), (u64, i64)>, w| {
+            if owner[w] != u16::MAX {
+                let x = r.vertex[w] as usize;
+                let e = acc.entry((owner[w], r.class_of[x])).or_default();
+                e.0 += 1;
+                e.1 += expand_size(r.size[x]);
+            }
+            acc
+        })
+        .reduce(HashMap::new, |mut a, b| {
+            for (k, (cnt, s)) in b {
+                let e = a.entry(k).or_default();
+                e.0 += cnt;
+                e.1 += s;
+            }
+            a
+        });
+    owner_of_suspect
+        .iter()
+        .map(|owners| {
+            let mut m: HashMap<u32, (u64, i64)> = HashMap::new();
+            for (&(o, class), &(cnt, s)) in &per_owner {
+                if owners.contains(&o) {
+                    let e = m.entry(class).or_default();
+                    e.0 += cnt;
+                    e.1 += s;
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+fn composition(c: &Ctx, by_class: &HashMap<u32, (u64, i64)>, retained: i64, what: &str, out: &mut String) {
+    let mut rows: Vec<(&u32, &(u64, i64))> = by_class.iter().collect();
+    rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(b.0)));
+    let _ = writeln!(
+        out,
+        "What {what} retain{} is made of, by class (the shallow sizes add up to the retained size):\n",
+        if what == "the suspect" { "s" } else { "" }
+    );
+    let _ = writeln!(out, "| Class | Objects | Shallow size | Share of what is retained |\n|---|---|---|---|");
+    for (class, &(count, shallow)) in rows.iter().take(COMPOSITION_ROWS) {
+        let share = if retained > 0 { shallow as f64 * 100.0 / retained as f64 } else { 0.0 };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {share:.1}% |",
+            cell(c.class_name(**class)),
+            thousands(count),
+            bytes(shallow)
+        );
+    }
+    if rows.len() > COMPOSITION_ROWS {
+        let _ = writeln!(out, "| ... {} more classes | | | |", rows.len() - COMPOSITION_ROWS);
+    }
+    out.push('\n');
+}
+
+fn top_consumers(c: &Ctx, out: &mut String) {
+    let threshold = CONSUMER_PERCENT * c.total / 100;
+    let top = c.children(None);
+    let _ = writeln!(out, "## Top consumers\n");
+    let _ = writeln!(
+        out,
+        "MAT's `top_consumers`: the objects at the top of the dominator tree, alone and grouped by class, by class \
+         loader and by package, those retaining more than {CONSUMER_PERCENT}% of the used heap ({}).\n",
+        bytes(threshold)
+    );
+
+    let _ = writeln!(out, "### Biggest objects\n");
+    let big: Vec<u32> = top.iter().map(|&x| x as u32).take_while(|&x| c.retained(x) > threshold).collect();
+    if big.is_empty() {
+        let _ = writeln!(out, "None over {CONSUMER_PERCENT}%.\n");
+    } else {
+        let _ = writeln!(out, "| Object | Shallow | Retained | Share |\n|---|---|---|---|");
+        for &x in &big {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                cell(&c.obj(x)),
+                bytes(c.shallow(x)),
+                bytes(c.retained(x)),
+                c.pct(c.retained(x))
+            );
+        }
+        out.push('\n');
+    }
+
+    let mut by_class: HashMap<u32, (u64, i64)> = HashMap::new();
+    let mut by_loader: HashMap<u32, (u64, i64)> = HashMap::new();
+    let mut by_package: HashMap<String, (u64, i64)> = HashMap::new();
+    for &x in top {
+        let x = x as u32;
+        let ret = c.retained(x);
+        let class = c.i.r.class_of[x as usize];
+        let e = by_class.entry(class).or_default();
+        e.0 += 1;
+        e.1 += ret;
+        let e = by_loader.entry(c.loader_of_object(x)).or_default();
+        e.0 += 1;
+        e.1 += ret;
+        // every enclosing package counts it
+        let pkg = package(c.class_name(class));
+        let mut prefix = String::new();
+        for part in pkg.split('.').filter(|p| !p.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(part);
+            let e = by_package.entry(prefix.clone()).or_default();
+            e.0 += 1;
+            e.1 += ret;
+        }
+        if pkg.is_empty() {
+            let e = by_package.entry("(no package)".to_string()).or_default();
+            e.0 += 1;
+            e.1 += ret;
+        }
+    }
+
+    let _ = writeln!(out, "### Biggest classes\n");
+    let mut rows: Vec<(u32, u64, i64)> =
+        by_class.into_iter().filter(|(_, v)| v.1 > threshold).map(|(k, v)| (k, v.0, v.1)).collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    if rows.is_empty() {
+        let _ = writeln!(out, "None over {CONSUMER_PERCENT}%.\n");
+    } else {
+        let _ = writeln!(out, "| Class | Objects at the top | Retained | Share |\n|---|---|---|---|");
+        for (class, count, ret) in rows {
+            let _ = writeln!(out, "| `{}` | {} | {} | {} |", cell(c.class_name(class)), thousands(count), bytes(ret), c.pct(ret));
+        }
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "### Biggest class loaders\n");
+    let mut rows: Vec<(u32, u64, i64)> =
+        by_loader.into_iter().filter(|(_, v)| v.1 > threshold).map(|(k, v)| (k, v.0, v.1)).collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    if rows.is_empty() {
+        let _ = writeln!(out, "None over {CONSUMER_PERCENT}%.\n");
+    } else {
+        let _ = writeln!(out, "| Class loader | Objects at the top | Retained | Share |\n|---|---|---|---|");
+        for (loader, count, ret) in rows {
+            let _ = writeln!(out, "| {} | {} | {} | {} |", cell(&c.obj(loader)), thousands(count), bytes(ret), c.pct(ret));
+        }
+        out.push('\n');
+    }
+
+    let _ = writeln!(out, "### Biggest packages\n");
+    let mut rows: Vec<(String, u64, i64)> =
+        by_package.into_iter().filter(|(_, v)| v.1 > threshold).map(|(k, v)| (k, v.0, v.1)).collect();
+    // as a tree: each package after its parent
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    if rows.is_empty() {
+        let _ = writeln!(out, "None over {CONSUMER_PERCENT}%.\n");
+    } else {
+        let _ = writeln!(out, "Each package includes its subpackages; indented under its parent.\n");
+        for (pkg, count, ret) in rows {
+            let depth = pkg.matches('.').count();
+            let _ = writeln!(
+                out,
+                "{}- `{pkg}`: {} ({}), {} objects at the top",
+                "  ".repeat(depth),
+                bytes(ret),
+                c.pct(ret),
+                thousands(count)
+            );
+        }
+        out.push('\n');
+    }
+}
+
+fn histogram(c: &Ctx, out: &mut String) {
+    let mut rows: Vec<(u32, u64, i64, i64)> = c
+        .class_idx
+        .keys()
+        .map(|&class| {
+            let (count, shallow) = c.per_class.get(&class).copied().unwrap_or((0, 0));
+            (class, count, shallow, c.i.class_retained.get(&class).copied().unwrap_or(0))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    let _ = writeln!(out, "## Class histogram\n");
+    let _ = writeln!(
+        out,
+        "The {HISTOGRAM_ROWS} classes whose instances retain the most, of {}. *Retained* is MAT's approximate retained \
+         size of all the class's instances together (as its histogram shows it): at least that much would be freed if \
+         they were all collected.\n",
+        thousands(rows.len() as u64)
+    );
+    let _ = writeln!(out, "| Class | Objects | Shallow size | Retained size | Share |\n|---|---|---|---|---|");
+    for (class, count, shallow, ret) in rows.iter().take(HISTOGRAM_ROWS) {
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} |",
+            cell(c.class_name(*class)),
+            thousands(*count),
+            bytes(*shallow),
+            bytes(*ret),
+            c.pct(*ret)
+        );
+    }
+    out.push('\n');
+}
+
+fn threads(c: &Ctx, out: &mut String) {
+    let i = c.i;
+    let mut threads: Vec<(u32, u32, Vec<u64>)> = Vec::new(); // (thread id, serial, frames)
+    for (_, trace) in i.dump.traces.iter() {
+        let Some(&addr) = i.model.thread2id.get(&trace.thread_serial) else { continue };
+        let Some(id) = c.id_of(addr) else { continue };
+        threads.push((id, trace.thread_serial, trace.frames.clone()));
+    }
+    let _ = writeln!(out, "## Threads\n");
+    if threads.is_empty() {
+        let _ = writeln!(out, "The dump has no thread stacks.\n");
+        return;
+    }
+    threads.sort_by(|a, b| c.retained(b.0).cmp(&c.retained(a.0)).then(a.0.cmp(&b.0)));
+    let _ = writeln!(
+        out,
+        "{} threads, by retained size (what each thread object keeps alive alone; objects its stack holds count only \
+         if nothing else holds them).\n",
+        thousands(threads.len() as u64)
+    );
+    let _ = writeln!(out, "| Thread | Retained | Share | Stack frames |\n|---|---|---|---|");
+    for (id, _, frames) in threads.iter().take(THREAD_ROWS) {
+        let _ = writeln!(out, "| {} | {} | {} | {} |", cell(&c.obj(*id)), bytes(c.retained(*id)), c.pct(c.retained(*id)), frames.len());
+    }
+    if threads.len() > THREAD_ROWS {
+        let _ = writeln!(out, "| ... {} more threads | | | |", threads.len() - THREAD_ROWS);
+    }
+    out.push('\n');
+    for (id, serial, frames) in threads.iter().take(THREAD_DETAILS) {
+        let _ = writeln!(out, "### Thread {}\n", c.obj(*id));
+        let _ = writeln!(out, "Retains {} ({}).\n", bytes(c.retained(*id)), c.pct(c.retained(*id)));
+        // locals by frame
+        let mut locals: HashMap<i32, Vec<u32>> = HashMap::new();
+        if let Some(list) = i.model.thread2locals.get(serial) {
+            for &(addr, frame) in list {
+                if let Some(x) = c.id_of(addr) {
+                    locals.entry(frame).or_default().push(x);
+                }
+            }
+        }
+        out.push_str("```\n");
+        for (k, &f) in frames.iter().enumerate().take(MAX_FRAMES) {
+            let _ = writeln!(out, "at {}", frame_text(i.dump, f).unwrap_or_else(|| "?".to_string()));
+            if let Some(xs) = locals.get_mut(&(k as i32)) {
+                xs.sort_by(|a, b| c.retained(*b).cmp(&c.retained(*a)).then(a.cmp(b)));
+                xs.dedup();
+                for &x in xs.iter().take(LOCALS_PER_FRAME) {
+                    let _ = writeln!(out, "    local {} retains {}", c.obj(x).replace('`', ""), bytes(c.retained(x)));
+                }
+                if xs.len() > LOCALS_PER_FRAME {
+                    let _ = writeln!(out, "    ... {} more locals", xs.len() - LOCALS_PER_FRAME);
+                }
+            }
+        }
+        if frames.len() > MAX_FRAMES {
+            let _ = writeln!(out, "... {} more frames", frames.len() - MAX_FRAMES);
+        }
+        out.push_str("```\n\n");
+    }
+}
