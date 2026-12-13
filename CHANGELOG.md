@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### New
+
+- The jar carries the Rust indexer for Linux (x86-64 and arm64, glibc 2.28 or later), macOS (Apple silicon and
+  Intel) and Windows (x86-64): `--parse --rust` without a path runs it, copied once to a cache folder of yours. The
+  environment variable `MAT_RUST_INDEXER` names another one, and the container image sets it to its own, so `--rust`
+  alone works there too. `--rust <path>` still runs the build you give.
+
+### Fixed
+
+- `--query --out` printed `?` for an arrow in its progress line with Java 17 on Windows.
+
 ## [0.3.0] - 2026-12-13
 
 From the command line, without an MCP client: `--parse` indexes a dump two to three times faster than MAT's first

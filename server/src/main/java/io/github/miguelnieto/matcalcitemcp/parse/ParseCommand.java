@@ -39,15 +39,16 @@ public final class ParseCommand {
   public static final String OPTION = "--parse";
 
   private static final String USAGE = String.join(System.lineSeparator(),
-      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer> [--report [--identical-objects]]]",
+      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust [<hprof-indexer>] [--report [--identical-objects]]]",
       "       <heap dump>...",
       "",
       "Builds the index files Eclipse MAT needs for each heap dump (HPROF), next to the dump, so that the MCP",
       "server opens the dump without parsing it.",
       "",
       "  --force   replace index files that already exist",
-      "  --rust    (experimental) read the dump with the Rust indexer of indexer-rs at this path, which",
-      "            writes the same files faster; dumps it does not handle go to the Java parser",
+      "  --rust    (experimental) read the dump with the Rust indexer, which writes the same files faster;",
+      "            dumps it does not handle go to the Java parser. Without a path, the one MAT_RUST_INDEXER",
+      "            names, else the one this jar carries for the platform",
       "  --report  (experimental, with --rust) also write <dump>.report.md: what MAT's System Overview and Leak",
       "            Suspects reports tell, with duplicate strings and classes, as one Markdown file",
       "  --identical-objects  (with --report) also find the instances of a class with the same field values",
@@ -90,6 +91,7 @@ public final class ParseCommand {
   private int run(String[] args) {
     boolean force = false;
     File rust = null;
+    boolean rustWanted = false;
     boolean report = false;
     boolean identical = false;
     List<File> dumps = new ArrayList<>();
@@ -98,15 +100,13 @@ public final class ParseCommand {
       if ("--force".equals(a)) {
         force = true;
       } else if ("--rust".equals(a)) {
-        if (i + 1 == args.length) {
-          err.println("--rust needs the path of the Rust indexer");
-          err.println(USAGE);
-          return 2;
-        }
-        rust = new File(args[++i]).getAbsoluteFile();
-        if (!rust.canExecute()) {
-          err.println("cannot run the Rust indexer " + rust);
-          return 2;
+        rustWanted = true;
+        if (i + 1 < args.length && BundledIndexer.isIndexerPath(args[i + 1])) {
+          rust = new File(args[++i]).getAbsoluteFile();
+          if (!rust.canExecute()) {
+            err.println("cannot run the Rust indexer " + rust);
+            return 2;
+          }
         }
       } else if ("--report".equals(a)) {
         report = true;
@@ -131,9 +131,19 @@ public final class ParseCommand {
       err.println("--identical-objects needs --report: it is a section of the heap report");
       return 2;
     }
-    if (report && rust == null) {
+    if (report && !rustWanted) {
       err.println("--report needs --rust: the report is written by the Rust indexer");
       return 2;
+    }
+    if (rustWanted && rust == null) {
+      try {
+        BundledIndexer.Found found = BundledIndexer.find();
+        rust = found.file();
+        out.println("Rust indexer: " + rust + " (" + found.origin() + ")");
+      } catch (BundledIndexer.Missing e) {
+        err.println("--rust: " + e.getMessage());
+        return 2;
+      }
     }
     int exit = 0;
     for (File dump : dumps) {

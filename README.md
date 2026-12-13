@@ -91,10 +91,9 @@ With Docker, run the image with the same argument:
 
 `indexer-rs/` holds a second indexer, written in Rust: a separate program that reads the dump and writes the same
 index files as MAT, byte for byte, while the Java side writes only MAT's small master index and checks that MAT
-opens the result. `--parse --rust <path>` uses it, and `--report` adds a heap report:
+opens the result. `--parse --rust` uses it, and `--report` adds a heap report:
 
-    cargo build --release --manifest-path indexer-rs/Cargo.toml      # once; needs a Rust toolchain
-    java -jar mat-calcite-mcp-<version>.jar --parse --rust indexer-rs/target/release/hprof-indexer --report /path/to/dump.hprof
+    java -jar mat-calcite-mcp-<version>.jar --parse --rust --report /path/to/dump.hprof
 
 What it gains, on dumps made for the purpose, on an 8-core machine with 15 GB of memory (wall times, end to end):
 
@@ -122,13 +121,18 @@ What it gains, on dumps made for the purpose, on an 8-core machine with 15 GB of
   snapshots.
 - **When it does not apply:** a gzipped dump, a file of several dumps (with `-DMAT_HPROF_DUMP_NR`), and HPROF records
   it does not know go to the Java parser or to MAT's, which the command says; it writes no report then.
-- **Where to get it:** the Docker image has it, at `/opt/mat-calcite-mcp/hprof-indexer` (below); with the jar, build
-  it with cargo as above. It is built
-  and tested on Linux x86-64, and compiles for Linux arm64, macOS and Windows, untested there.
+- **Where it comes from:** the jar carries it for Linux (x86-64 and arm64, glibc 2.28 or later: RHEL 8, Debian 10,
+  Ubuntu 18.10 and later), macOS (Apple silicon and Intel) and Windows (x86-64), each built, tested and run on its
+  own system for the release. A program cannot run from inside a jar, so `--rust` copies the one for your system
+  once to a cache folder (`~/.cache/mat-calcite-mcp`, or `$XDG_CACHE_HOME`; `~/Library/Caches/mat-calcite-mcp` on
+  macOS; `%LOCALAPPDATA%\mat-calcite-mcp` on Windows), under a name made of its SHA-256, and runs it from there.
+  `--rust <path>` runs another build instead, such as one of your own (`cargo build --release` in `indexer-rs/`), and
+  so does `--rust` when the environment variable `MAT_RUST_INDEXER` names one. The Docker image sets it to its own
+  copy.
 
 With Docker:
 
-    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx4g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/dump.hprof
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx4g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse --rust --report /dumps/dump.hprof
 
 `--memory`, if you give it, must leave room for the Rust indexer as well as the JVM: see [Memory](#memory).
 
@@ -265,7 +269,9 @@ The Rust indexer (`indexer-rs/`, experimental) is a separate build, with a Rust 
     cargo build --release --manifest-path indexer-rs/Cargo.toml
     cargo test --release --manifest-path indexer-rs/Cargo.toml
 
-This writes `indexer-rs/target/release/hprof-indexer`, for `--parse --rust`. Build it before `./gradlew check` and the
+This writes `indexer-rs/target/release/hprof-indexer`, which the jar then carries for this machine's system (the
+release builds it on each system and passes the five to Gradle with `-Pindexers=<folder>`, as
+`<folder>/<system>-<cpu>/hprof-indexer`). Build it before `./gradlew check` and the
 tests run the `--rust` path too: they compare its index files with MAT's, byte for byte, and its heap report with
 MAT's queries. Without it those tests are skipped; `-Drust.indexer=<path>` points them to another build. With a
 checkout of Eclipse MAT next to this one (`../mat`), or `-Dmat.test.dumps=<folder>`, they also run both parsers on
