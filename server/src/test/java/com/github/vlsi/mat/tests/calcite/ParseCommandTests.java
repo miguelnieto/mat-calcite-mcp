@@ -9,6 +9,7 @@ import org.eclipse.mat.snapshot.UnreachableObjectsHistogram;
 import org.eclipse.mat.snapshot.model.GCRootInfo;
 import org.eclipse.mat.snapshot.model.IClass;
 import org.eclipse.mat.snapshot.model.IObject;
+import org.eclipse.mat.snapshot.model.IObjectArray;
 import org.eclipse.mat.snapshot.model.IStackFrame;
 import org.eclipse.mat.snapshot.model.IThreadStack;
 import org.eclipse.mat.util.VoidProgressListener;
@@ -164,6 +165,16 @@ public class ParseCommandTests {
     ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
     try {
       long heap = snapshot.getSnapshotInfo().getUsedHeapSize();
+      // the system properties as MAT reads them, and the threads with their names, states and stacks
+      IClass system = snapshot.getClassesByName("java.lang.System", false).iterator().next();
+      IObject props = (IObject) system.resolveValue("props");
+      for (String key : List.of("java.version", "user.dir", "sun.java.command")) {
+        String row = "| `" + key + "` | " + propertyOf(snapshot, props, key) + " |";
+        Assert.assertTrue(row + "\n" + report, report.contains(row));
+      }
+      Assert.assertTrue(report, report.contains("| `java.lang.Thread` @ 0x7bfe63df0 \"main\" | RUNNABLE | no | "));
+      Assert.assertTrue(report, report.contains("### Thread `java.lang.Thread` @ 0x7bfe63df0 \"main\""));
+      Assert.assertTrue(report, report.contains("at java.lang.OutOfMemoryError.<init>()V (OutOfMemoryError.java:48)"));
       Assert.assertTrue(report, report.contains("| Used heap (reachable objects) | " + bytes(heap)));
       int[] top = snapshot.getImmediateDominatedIds(-1);
       int k = 0;
@@ -205,6 +216,20 @@ public class ParseCommandTests {
     }
   }
 
+  /** A property of a JDK 8 {@code java.util.Properties}, looked up in its hash table with MAT's object model. */
+  private static String propertyOf(ISnapshot snapshot, IObject props, String key) throws SnapshotException {
+    IObjectArray table = (IObjectArray) props.resolveValue("table");
+    for (long address : table.getReferenceArray()) {
+      for (IObject e = address == 0 ? null : snapshot.getObject(snapshot.mapAddressToId(address)); e != null;
+          e = (IObject) e.resolveValue("next")) {
+        if (key.equals(((IObject) e.resolveValue("key")).getClassSpecificName())) {
+          return ((IObject) e.resolveValue("value")).getClassSpecificName();
+        }
+      }
+    }
+    throw new AssertionError("no property " + key);
+  }
+
   /** Bytes as the report writes them: "1,234 B", and above 1 KiB the binary unit too. */
   private static String bytes(long b) {
     String s = String.format(Locale.ROOT, "%,d B", b);
@@ -221,12 +246,18 @@ public class ParseCommandTests {
     return unit == null ? s : String.format(Locale.ROOT, "%s (%.1f %s)", s, v, unit);
   }
 
-  /** An object as the report names it. */
+  /** An object as the report names it, with the name of a thread or the text of a string as MAT gives them. */
   private static String label(ISnapshot snapshot, int id) throws SnapshotException {
     IObject o = snapshot.getObject(id);
     String address = "0x" + Long.toHexString(o.getObjectAddress());
-    return o instanceof IClass c ? "class `" + c.getName() + "` @ " + address
-        : "`" + o.getClazz().getName() + "` @ " + address;
+    if (o instanceof IClass c) {
+      return "class `" + c.getName() + "` @ " + address;
+    }
+    String label = "`" + o.getClazz().getName() + "` @ " + address;
+    if (o.getClazz().doesExtend("java.lang.Thread") || o.getClazz().getName().equals("java.lang.String")) {
+      label += " \"" + o.getClassSpecificName() + "\"";
+    }
+    return label;
   }
 
   @Test

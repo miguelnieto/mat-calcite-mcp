@@ -133,25 +133,28 @@ tables of numbers instead of charts and every object named by class and address,
 It is computed from what the indexer has in memory at the end (dominator tree, retained sizes, classes, GC roots,
 stacks), with MAT's rules, so the numbers are MAT's:
 
-- overview: sizes, counts, dump date, unreachable objects removed
+- overview: sizes, counts, dump date, unreachable objects removed, the JVM, OS and command line, and all the system
+  properties (`java.lang.System.props`)
 - leak suspects (`find_leaks` at 10%, as the Leak Suspects report runs it): single objects with their accumulation
   point (the chain down to it, what it holds), and classes whose instances at the top of the dominator tree retain
   more than 10%; for each, what the retained memory is made of by class
 - top consumers (`top_consumers` at 1%): biggest objects, classes, class loaders, packages
 - class histogram by MAT's approximate retained size
-- threads by retained size, with the stacks of the biggest and the locals of each frame
+- threads by retained size, with name, state and daemon flag, the stacks of the biggest and the locals of each frame
+- threads, class loaders (their `name` field, JDK 9+) and strings are named wherever they appear
 
-It takes under a second on the 40 M-object dumps (0.8 s orderly40m, 0.7 s random28m; plus 2–3.6 s for the classes'
+Field values are read from the dump (`src/heap.rs`), finding each object through `o2hprof.index` read back from the
+file, so the positions need no memory; strings are JDK 8 `char[]` or JDK 9+ `byte[]` with a coder.
+
+It takes under a second on the 40 M-object dumps (0.9 s orderly40m, 0.7 s random28m; plus 2–3.6 s for the classes'
 retained sizes, which `--model` computes anyway), and does not raise the peak memory. A server test checks its
-suspects and biggest objects against MAT's snapshot of the sample dump.
+suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump.
 
 Planned, in this order:
 
-1. read field values from the dump: thread names, system properties, class loader names (strings as JDK 8 `char[]`
-   and JDK 9+ `byte[]` with a coder)
-2. the shortest path from a GC root to each suspect, without weak and soft references, as MAT's report shows it; and
+1. the shortest path from a GC root to each suspect, without weak and soft references, as MAT's report shows it; and
    for a class suspect, MAT's common path to the instances and its accumulation point
-3. compare with MAT's report on large dumps and time MAT's report runs
+2. compare with MAT's report on large dumps and time MAT's report runs
 
 ## MAT rules it reproduces
 

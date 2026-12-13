@@ -282,3 +282,74 @@ mod tests {
         }
     }
 }
+
+/// Reads single values back from a `LongIndexStreamer` file, such as `o2hprof.index`, without loading it.
+pub struct LongIndexReader {
+    map: memmap2::Mmap,
+    starts: Vec<u64>,
+    page_size: u64,
+    n: u64,
+}
+
+impl LongIndexReader {
+    pub fn open(path: &Path) -> io::Result<LongIndexReader> {
+        let file = File::open(path)?;
+        // SAFETY: the file was written by this process and is not changed while it is read.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a long index", path.display()));
+        let len = map.len();
+        if len < 16 {
+            return Err(bad());
+        }
+        let page_size = i32::from_be_bytes(map[len - 8..len - 4].try_into().unwrap()) as u64;
+        let n = i32::from_be_bytes(map[len - 4..].try_into().unwrap()) as u64;
+        if page_size == 0 {
+            return Err(bad());
+        }
+        let pages = n.div_ceil(page_size) as usize;
+        let at = len.checked_sub(8 + 8 * (pages + 1)).ok_or_else(bad)?;
+        let starts = (0..=pages).map(|k| i64::from_be_bytes(map[at + 8 * k..at + 8 * k + 8].try_into().unwrap()) as u64).collect();
+        Ok(LongIndexReader { map, starts, page_size, n })
+    }
+
+    pub fn get(&self, i: u64) -> Option<i64> {
+        if i >= self.n {
+            return None;
+        }
+        let page = self.starts[(i / self.page_size) as usize] as usize;
+        let (bits, trailing) = (self.map[page] as u64, self.map[page + 1] as u32);
+        if bits == 0 {
+            return Some(0);
+        }
+        let first = (i % self.page_size) * bits;
+        let mut v: u128 = 0;
+        let (from, to) = (first / 8, (first + bits - 1) / 8);
+        for b in from..=to {
+            v = (v << 8) | self.map[page + 2 + b as usize] as u128;
+        }
+        let shift = (to + 1) * 8 - (first + bits);
+        let v = ((v >> shift) & ((1u128 << bits) - 1)) as u64;
+        Some(if trailing >= 64 { 0 } else { (v << trailing) as i64 })
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn long_index_reads_back_what_was_written() {
+        let dir = std::env::temp_dir().join(format!("matindex-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("o2hprof.index");
+        let n = 1_200_003u64;
+        let value = |i: u64| (i * 7919 % 1_000_003 * 24 + 48) as i64;
+        write_long_index(&path, n, value).unwrap();
+        let r = LongIndexReader::open(&path).unwrap();
+        for i in (0..n).step_by(997).chain([0, 499_999, 500_000, n - 1]) {
+            assert_eq!(r.get(i), Some(value(i)), "value {i}");
+        }
+        assert_eq!(r.get(n), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

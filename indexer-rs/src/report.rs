@@ -7,6 +7,7 @@
 //! with MAT's approximate retained sizes), so they are the ones MAT's reports give.
 
 use crate::analysis::Reachable;
+use crate::heap::Heap;
 use crate::matcol::expand_size;
 use crate::parse::{frame_text, Dump, Model};
 use rayon::prelude::*;
@@ -30,6 +31,10 @@ const THREAD_ROWS: usize = 100;
 const THREAD_DETAILS: usize = 10;
 const MAX_FRAMES: usize = 50;
 const LOCALS_PER_FRAME: usize = 5;
+/// `system_properties` in MAT's overview shows at most this many.
+const MAX_PROPERTIES: usize = 1000;
+const NAME_CHARS: usize = 80;
+const PROPERTY_CHARS: usize = 500;
 
 pub struct Input<'a, 'd> {
     pub dump_name: &'a str,
@@ -46,6 +51,8 @@ pub struct Input<'a, 'd> {
     /// MAT's approximate retained size of each class's instances, by class id.
     pub class_retained: &'a HashMap<u32, i64>,
     pub gc_roots: usize,
+    /// Field values, when `o2hprof.index` could be read back.
+    pub heap: Option<Heap<'a>>,
 }
 
 /// What every section needs.
@@ -79,7 +86,8 @@ impl Ctx<'_, '_> {
         self.class_idx.contains_key(&id)
     }
 
-    /// An object as the report names it: its class and address, or the class it is.
+    /// An object as the report names it: its class and address, or the class it is; then the name of a thread or
+    /// class loader, or the text of a string, in quotes.
     fn obj(&self, id: u32) -> String {
         let addr = self.i.addrs[id as usize];
         if self.is_class(id) {
@@ -87,8 +95,67 @@ impl Ctx<'_, '_> {
         } else if addr == 0 {
             "`<system class loader>` @ 0x0".to_string()
         } else {
-            format!("`{}` @ 0x{addr:x}", self.class_name(self.i.r.class_of[id as usize]))
+            let base = format!("`{}` @ 0x{addr:x}", self.class_name(self.i.r.class_of[id as usize]));
+            match self.name(id) {
+                Some(name) => format!("{base} \"{}\"", name.replace('\n', "\\n").replace('`', "'")),
+                None => base,
+            }
         }
+    }
+
+    /// The name of a thread or a class loader, or the text of a string.
+    fn name(&self, id: u32) -> Option<String> {
+        let h = self.i.heap.as_ref()?;
+        if h.class_name(id) == "java.lang.String" {
+            return h.string(id, NAME_CHARS);
+        }
+        if self.loaders.contains(&id) || h.is_instance_of(id, "java.lang.Thread") || h.is_instance_of(id, "java.lang.ClassLoader") {
+            return h.field_obj(id, "name").and_then(|n| h.string(n, NAME_CHARS)).filter(|n| !n.is_empty());
+        }
+        None
+    }
+
+    /// A thread's state and whether it is a daemon, from its fields (in `holder` from JDK 19).
+    fn thread_state(&self, id: u32) -> (Option<&'static str>, Option<bool>) {
+        let Some(h) = self.i.heap.as_ref() else { return (None, None) };
+        let holder = h.field_obj(id, "holder");
+        let get = |name: &str| h.field(id, name).or_else(|| holder.and_then(|x| h.field(x, name)));
+        let state = get("threadStatus").and_then(|v| v.int()).map(|s| {
+            // sun.misc.VM.toThreadState
+            if s & 0x4 != 0 {
+                "RUNNABLE"
+            } else if s & 0x400 != 0 {
+                "BLOCKED"
+            } else if s & 0x10 != 0 {
+                "WAITING"
+            } else if s & 0x20 != 0 {
+                "TIMED_WAITING"
+            } else if s & 0x2 != 0 {
+                "TERMINATED"
+            } else if s & 0x1 == 0 {
+                "NEW"
+            } else {
+                "RUNNABLE"
+            }
+        });
+        (state, get("daemon").and_then(|v| v.bool()))
+    }
+
+    /// The system properties: `java.lang.System.props`, sorted by key.
+    fn system_properties(&self) -> Option<Vec<(String, String)>> {
+        let h = self.i.heap.as_ref()?;
+        let props = h.static_field("java.lang.System", "props")?.obj()?;
+        let mut out: Vec<(String, String)> = h
+            .map_entries(props, MAX_PROPERTIES)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = h.string(k?, PROPERTY_CHARS)?;
+                let value = v.and_then(|v| h.string(v, PROPERTY_CHARS)).unwrap_or_default();
+                Some((key, value))
+            })
+            .collect();
+        out.sort();
+        Some(out)
     }
 
     fn shallow(&self, id: u32) -> i64 {
@@ -257,7 +324,35 @@ fn overview(c: &Ctx, out: &mut String) {
     let _ = writeln!(out, "| Classes | {} |", thousands(c.class_idx.len() as u64));
     let _ = writeln!(out, "| Class loaders | {} |", thousands(c.loaders.len() as u64));
     let _ = writeln!(out, "| GC roots (objects) | {} |", thousands(i.gc_roots as u64));
-    let _ = writeln!(out, "| Threads with a stack | {} |\n", thousands(i.dump.traces.len().saturating_sub(1) as u64));
+    let _ = writeln!(out, "| Threads with a stack | {} |", thousands(i.dump.traces.len().saturating_sub(1) as u64));
+    let props = c.system_properties();
+    if let Some(props) = &props {
+        let get = |k: &str| props.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        let join = |keys: &[&str]| keys.iter().filter_map(|k| get(k)).collect::<Vec<_>>().join(" ");
+        for (label, keys) in [
+            ("Java", &["java.vm.name", "java.runtime.version"][..]),
+            ("Java vendor", &["java.vendor"][..]),
+            ("Java home", &["java.home"][..]),
+            ("Operating system", &["os.name", "os.version", "os.arch"][..]),
+            ("Command", &["sun.java.command"][..]),
+            ("Working directory", &["user.dir"][..]),
+        ] {
+            let v = join(keys);
+            if !v.is_empty() {
+                let _ = writeln!(out, "| {label} | {} |", cell(&v));
+            }
+        }
+    }
+    out.push('\n');
+    if let Some(props) = props.filter(|p| !p.is_empty()) {
+        let _ = writeln!(out, "### System properties\n");
+        let _ = writeln!(out, "`java.lang.System.props`, {} entries, by key.\n", props.len());
+        let _ = writeln!(out, "| Key | Value |\n|---|---|");
+        for (k, v) in props {
+            let _ = writeln!(out, "| `{}` | {} |", cell(&k), cell(&v.replace('\r', "\\r").replace('\n', "\\n")));
+        }
+        out.push('\n');
+    }
 }
 
 /// Milliseconds since the epoch as "YYYY-MM-DD HH:MM:SS".
@@ -739,12 +834,22 @@ fn threads(c: &Ctx, out: &mut String) {
          if nothing else holds them).\n",
         thousands(threads.len() as u64)
     );
-    let _ = writeln!(out, "| Thread | Retained | Share | Stack frames |\n|---|---|---|---|");
+    let _ = writeln!(out, "| Thread | State | Daemon | Retained | Share | Stack frames |\n|---|---|---|---|---|---|");
     for (id, _, frames) in threads.iter().take(THREAD_ROWS) {
-        let _ = writeln!(out, "| {} | {} | {} | {} |", cell(&c.obj(*id)), bytes(c.retained(*id)), c.pct(c.retained(*id)), frames.len());
+        let (state, daemon) = c.thread_state(*id);
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} |",
+            cell(&c.obj(*id)),
+            state.unwrap_or("?"),
+            daemon.map_or("?", |d| if d { "yes" } else { "no" }),
+            bytes(c.retained(*id)),
+            c.pct(c.retained(*id)),
+            frames.len()
+        );
     }
     if threads.len() > THREAD_ROWS {
-        let _ = writeln!(out, "| ... {} more threads | | | |", threads.len() - THREAD_ROWS);
+        let _ = writeln!(out, "| ... {} more threads | | | | | |", threads.len() - THREAD_ROWS);
     }
     out.push('\n');
     for (id, serial, frames) in threads.iter().take(THREAD_DETAILS) {

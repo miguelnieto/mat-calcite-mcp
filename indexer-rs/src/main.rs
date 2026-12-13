@@ -1,5 +1,6 @@
 mod analysis;
 mod fail;
+mod heap;
 mod hprof;
 mod matcol;
 mod huge;
@@ -218,7 +219,16 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
         if let (Some(old_ids), Some(class_keys), Some(class_retained)) = (&old_ids, &class_keys, &class_retained) {
             model::write(&file("rsmodel"), dump, model, old_ids, r, class_keys, class_retained)?;
         }
+        // the report reads objects through o2hprof.index
+        early.join().unwrap()?;
         if let (Some(addrs), Some(class_retained)) = (&report_addrs, &class_retained) {
+            let heap = match matindex::LongIndexReader::open(&file("o2hprof.index")) {
+                Ok(o2hprof) => Some(heap::Heap::new(&data, dump, model, r, addrs, o2hprof)),
+                Err(e) => {
+                    eprintln!("the report has no field values: {e}");
+                    None
+                }
+            };
             let dump_name = path.file_name().map_or_else(|| path.to_string_lossy(), |f| f.to_string_lossy());
             report::write(
                 &file("report.md"),
@@ -234,12 +244,12 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
                     out_header: &out_header,
                     class_retained,
                     gc_roots: root_ids.len(),
+                    heap,
                 },
             )?;
             phase("heap report");
         }
         drop(idom);
-        early.join().unwrap()?;
         Ok(())
     })?;
     phase("write the index files");
