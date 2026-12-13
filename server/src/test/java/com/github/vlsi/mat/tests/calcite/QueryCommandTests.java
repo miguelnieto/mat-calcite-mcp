@@ -103,7 +103,7 @@ public class QueryCommandTests {
     List<String> lines = Files.readAllLines(out.resolve("strings.csv"));
     Assert.assertEquals("s", lines.get(0));
     Assert.assertTrue(String.valueOf(lines.size()), lines.size() > 1000);
-    Assert.assertTrue(run.err, run.err.contains("strings.sql: " + (lines.size() - 1) + " rows → " + out.resolve("strings.csv")));
+    Assert.assertTrue(run.err, run.err.contains("strings.sql: " + (lines.size() - 1) + " rows written to " + out.resolve("strings.csv")));
 
     run = query(dump(), queries.resolve("strings.sql").toString(), "--out", out.toString());
     Assert.assertEquals(run.err, 0, run.exit);

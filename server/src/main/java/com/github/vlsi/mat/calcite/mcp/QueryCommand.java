@@ -207,7 +207,7 @@ public final class QueryCommand {
             } finally {
               Files.deleteIfExists(temp);
             }
-            summary = summary + " → " + file;
+            summary = summary + " written to " + file;
           }
         } catch (Exception e) {
           failed++;
