@@ -113,9 +113,9 @@ What it gains, on dumps made for the purpose, on an 8-core machine with 15 GB of
   rather than Java objects, and frees each one as soon as it is done with. See [Memory](#memory).
 - **The heap report** (`--report`): `dump.report.md` next to `dump.hprof`, what MAT's Leak Suspects and System Overview reports tell, as
   one Markdown file written for an assistant to read: leak suspects with their accumulation points and paths from GC
-  roots, top consumers, the class histogram, duplicate strings and duplicate classes, threads with their stacks,
-  system properties. Computed with MAT's rules from what the indexer has in memory at the end, so its numbers are
-  MAT's, in one to two seconds rather than half a minute for MAT's reports. Duplicate strings group every string, in
+  roots, top consumers, the class histogram, duplicate strings, duplicate classes, identical objects (same class,
+  same field values), threads with their stacks, system properties. Computed with MAT's rules from what the indexer has in memory at the end, so its numbers are
+  MAT's, in two to three seconds rather than half a minute for MAT's reports. Duplicate strings group every string, in
   parallel, where MAT's `group_by_value` takes 8.7 s for 1.7 M strings on one thread.
 - **Same files as MAT:** the tests compare every index file with MAT's, byte for byte, on the sample dump, a dump of
   the test JVM and the ten HPROF dumps of MAT's own tests (JDK 5 to 9, 32 and 64 bit), then every object of the two

@@ -424,6 +424,8 @@ public class ParseCommandTests {
       Assert.assertTrue(report, report.contains("No value is held by 10 strings or more."));
     }
 
+    assertIdenticalObjectsMatchMat(report, snapshot);
+
     IResult classes = SnapshotQuery.lookup("duplicate_classes", snapshot).execute(new VoidProgressListener());
     List<?> names = ((org.eclipse.mat.query.IResultTree) classes).getElements();
     if (names.isEmpty()) {
@@ -435,6 +437,52 @@ public class ParseCommandTests {
           names.size(), all);
       Assert.assertTrue(expected + "\n" + report, report.contains(expected));
     }
+  }
+
+  /**
+   * Identical objects, from MAT's field values of each instance: the same class and equal values, a reference equal
+   * when it is to the same address. Strings, java.lang.Class instances and instances without fields are left out.
+   */
+  private static void assertIdenticalObjectsMatchMat(String report, ISnapshot snapshot) throws Exception {
+    Map<List<Object>, long[]> alike = new HashMap<>();
+    for (int id = 0; id < snapshot.getSnapshotInfo().getNumberOfObjects(); id++) {
+      if (snapshot.isArray(id) || snapshot.isClass(id)
+          || !(snapshot.getObject(id) instanceof org.eclipse.mat.snapshot.model.IInstance instance)) {
+        continue;
+      }
+      String className = instance.getClazz().getName();
+      if (instance.getFields().isEmpty() || className.equals("java.lang.String") || className.equals("java.lang.Class")
+          || instance.getObjectAddress() == 0) {
+        continue;
+      }
+      List<Object> key = new ArrayList<>();
+      key.add(instance.getClazz().getObjectId());
+      for (org.eclipse.mat.snapshot.model.Field f : instance.getFields()) {
+        Object v = f.getValue();
+        key.add(v instanceof org.eclipse.mat.snapshot.model.ObjectReference ref ? "@" + ref.getObjectAddress() : v);
+      }
+      long[] group = alike.computeIfAbsent(key, k -> new long[2]);
+      group[0]++;
+      group[1] = instance.getUsedHeapSize();
+    }
+    long copies = 0;
+    long values = 0;
+    long freed = 0;
+    for (long[] group : alike.values()) {
+      if (group[0] > 1) {
+        values++;
+        copies += group[0] - 1;
+        freed += (group[0] - 1) * group[1];
+      }
+    }
+    if (values == 0) {
+      Assert.assertTrue(report, report.contains("No two objects of a class have the same field values."));
+      return;
+    }
+    String expected = String.format(Locale.ROOT, "%,d objects are copies of another object of their class, of %,d"
+        + " distinct values", copies, values);
+    Assert.assertTrue(expected + "\n" + report, report.contains(expected));
+    Assert.assertTrue(bytes(freed) + "\n" + report, report.contains("would free about " + bytes(freed) + " ("));
   }
 
   /**

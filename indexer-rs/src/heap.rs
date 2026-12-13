@@ -235,7 +235,9 @@ impl<'a> Heap<'a> {
     }
 
     /// The value of an instance field, found by name; the subclass's field when several classes declare one.
-    pub fn field(&self, id: u32, name: &str) -> Option<Value> {
+    /// An instance's field values as they lie in the dump, references as addresses; None for an object that is not an
+    /// instance (an array, a class) or not in the dump.
+    pub fn instance_data(&self, id: u32) -> Option<&'a [u8]> {
         let rec = self.record(id)?;
         if rec[0] != INSTANCE_DUMP {
             return None;
@@ -244,7 +246,40 @@ impl<'a> Heap<'a> {
         // id, stack serial, class id, length
         let data_at = 1 + ids + 4 + ids + 4;
         let len = u32::from_be_bytes(rec.get(1 + ids + 4 + ids..data_at)?.try_into().ok()?) as usize;
-        let data = rec.get(data_at..data_at + len)?;
+        rec.get(data_at..data_at + len)
+    }
+
+    /// Whether the instances of a class (new id) have fields, their own or their superclasses'.
+    pub fn has_fields(&self, class: u32) -> bool {
+        self.layouts.get(&class).is_some_and(|l| !l.is_empty())
+    }
+
+    /// An instance's fields, its class's first and then its superclasses', with their values.
+    pub fn fields(&self, id: u32) -> Vec<(&str, Value)> {
+        let (Some(data), Some(layout)) = (self.instance_data(id), self.layouts.get(&self.r.class_of[id as usize])) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (field, ty) in layout {
+            let Ok(size) = type_size(*ty, self.id_size) else { break };
+            let Some(bytes) = data.get(at..at + size) else { break };
+            out.push((
+                field.as_str(),
+                if *ty == T_OBJECT {
+                    Value::Obj(self.id_of(read_id(bytes)))
+                } else {
+                    Value::Prim(*ty, bytes.iter().fold(0u64, |v, &b| (v << 8) | b as u64))
+                },
+            ));
+            at += size;
+        }
+        out
+    }
+
+    pub fn field(&self, id: u32, name: &str) -> Option<Value> {
+        let data = self.instance_data(id)?;
+        let ids = self.id_size;
         let layout = self.layouts.get(&self.r.class_of[id as usize])?;
         let mut at = 0;
         for (field, ty) in layout {

@@ -16,8 +16,8 @@
   [Run SQL queries from the command line](README.md#run-sql-queries-from-the-command-line).
 - Experimental: `--parse --rust <hprof-indexer>` indexes with a separate program in Rust (`indexer-rs/`, built with
   cargo), which writes the same files as MAT five to six times faster than MAT's first open, with about 70 to 80
-  bytes per object; `--report` adds `dump.report.md`, MAT's leak suspects and system overview, with duplicate strings
-  and duplicate classes, as one Markdown file, in one to two seconds. See [Faster indexing with the Rust indexer](README.md#faster-indexing-with-the-rust-indexer-experimental)
+  bytes per object; `--report` adds `dump.report.md`, MAT's leak suspects and system overview, with duplicate strings,
+  duplicate classes and identical objects, as one Markdown file, in two to three seconds. See [Faster indexing with the Rust indexer](README.md#faster-indexing-with-the-rust-indexer-experimental)
   and [Memory](README.md#memory).
 
 ## [0.2.0] - 2026-11-07

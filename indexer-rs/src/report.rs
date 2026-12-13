@@ -7,7 +7,7 @@
 //! with MAT's approximate retained sizes), so they are the ones MAT's reports give.
 
 use crate::analysis::Reachable;
-use crate::heap::{decode, Heap};
+use crate::heap::{decode, Heap, Value};
 use crate::paths::{Paths, Step};
 use crate::matcol::expand_size;
 use crate::parse::{frame_text, Dump, Model};
@@ -51,6 +51,10 @@ const DUPLICATE_MIN: usize = 10;
 const DUPLICATE_ROWS: usize = 30;
 const DUPLICATE_CLASS_ROWS: usize = 30;
 const DUPLICATE_LOADERS: usize = 3;
+const IDENTICAL_CLASS_ROWS: usize = 30;
+const IDENTICAL_VALUE_ROWS: usize = 20;
+const IDENTICAL_FIELDS: usize = 6;
+const FIELD_CHARS: usize = 40;
 
 pub struct Input<'a, 'd> {
     pub dump_name: &'a str,
@@ -315,6 +319,7 @@ pub fn write(path: &std::path::Path, i: &Input) -> std::io::Result<()> {
     histogram(&ctx, &mut out);
     duplicate_strings(&ctx, &mut out);
     duplicate_classes(&ctx, &mut out);
+    identical_objects(&ctx, &mut out);
     threads(&ctx, &mut out);
     std::fs::write(path, out)
 }
@@ -333,7 +338,7 @@ fn header(c: &Ctx, out: &mut String) {
     let _ = writeln!(
         out,
         "What Eclipse MAT's System Overview and Leak Suspects reports tell, with its duplicate strings and duplicate \
-         classes, computed by hprof-indexer with MAT's rules.\n\n\
+         classes, and identical objects, computed by hprof-indexer with MAT's rules.\n\n\
          How to read it:\n\n\
          - *Shallow* size: the object's own memory. *Retained* size: what would be freed if the object were collected, \
          i.e. the objects it alone keeps alive (those it dominates), itself included. Percentages are of the used heap.\n\
@@ -1088,6 +1093,153 @@ fn duplicate_strings(c: &Ctx, out: &mut String) {
         );
     }
     out.push('\n');
+}
+
+/// An instance and the hash of its class and field values: 12 bytes, as there is one for almost every object.
+#[derive(Clone, Copy)]
+#[repr(C, packed(4))]
+struct Keyed {
+    hash: u64,
+    id: u32,
+}
+
+/// A hash of a few dozen bytes; strong enough, as instances of an equal hash are compared byte for byte.
+fn fx_hash(class: u32, data: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = ((class as u64) << 32 | data.len() as u64).wrapping_mul(K);
+    let mut words = data.chunks_exact(8);
+    for w in &mut words {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(K);
+    }
+    for &b in words.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+    }
+    h ^ (h >> 29)
+}
+
+/// Instances of the same class with the same value in every field: their bytes in the dump are equal, a reference
+/// being equal when it is to the same object. Strings have their own section; arrays, `java.lang.Class` instances
+/// (the primitive types' classes) and classes without instance fields (all of whose instances are alike, such as
+/// `new Object()` locks) are left out.
+fn identical_objects(c: &Ctx, out: &mut String) {
+    let Some(h) = c.i.heap else { return };
+    let r = c.i.r;
+    let classes: HashSet<u32> = c
+        .class_idx
+        .keys()
+        .copied()
+        .filter(|&k| h.has_fields(k) && !c.class_name(k).ends_with("[]"))
+        // a string is in Duplicate strings; a java.lang.Class instance (int.class...) is its identity
+        .filter(|&k| !matches!(c.class_name(k), "java.lang.String" | "java.lang.Class"))
+        .collect();
+    let mut keyed: Vec<Keyed> = (0..r.n as u32)
+        .into_par_iter()
+        .filter(|&id| classes.contains(&r.class_of[id as usize]))
+        .filter_map(|id| Some(Keyed { hash: fx_hash(r.class_of[id as usize], h.instance_data(id)?), id }))
+        .collect();
+    keyed.par_sort_unstable_by_key(|k| (k.hash, k.id));
+    let runs: Vec<&[Keyed]> = keyed.chunk_by(|a, b| ({ a.hash }) == ({ b.hash })).filter(|run| run.len() > 1).collect();
+    // (freed by keeping one, objects alike, the first, its class)
+    let mut groups: Vec<(i64, usize, u32, u32)> = runs
+        .par_iter()
+        .flat_map_iter(|run| {
+            let mut alike: HashMap<(u32, &[u8]), Vec<u32>> = HashMap::new();
+            for k in *run {
+                let id = k.id;
+                if let Some(data) = h.instance_data(id) {
+                    alike.entry((r.class_of[id as usize], data)).or_default().push(id);
+                }
+            }
+            alike.into_iter().filter(|(_, ids)| ids.len() > 1).map(|((class, _), ids)| {
+                let first = *ids.iter().min().unwrap();
+                ((ids.len() as i64 - 1) * c.shallow(first), ids.len(), first, class)
+            })
+        })
+        .collect();
+    drop(keyed);
+    groups.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let _ = writeln!(out, "## Identical objects\n");
+    if groups.is_empty() {
+        let _ = writeln!(out, "No two objects of a class have the same field values.\n");
+        return;
+    }
+    let copies: u64 = groups.iter().map(|g| g.1 as u64 - 1).sum();
+    let freed: i64 = groups.iter().map(|g| g.0).sum();
+    let _ = writeln!(
+        out,
+        "{} objects are copies of another object of their class, of {} distinct values: the same class and the same \
+         value in every field, a reference being the same when it is to the same object. Keeping one object of each \
+         value would free about {} ({} of the heap), where the application can share them: not objects it changes, \
+         compares by identity or locks on. Strings are in Duplicate strings; arrays, and classes without instance \
+         fields, are left out.\n",
+        thousands(copies),
+        thousands(groups.len() as u64),
+        bytes(freed),
+        c.pct(freed)
+    );
+    // class: (copies, values, freed)
+    let mut by_class: HashMap<u32, (u64, u64, i64)> = HashMap::new();
+    for g in &groups {
+        let e = by_class.entry(g.3).or_default();
+        e.0 += g.1 as u64 - 1;
+        e.1 += 1;
+        e.2 += g.0;
+    }
+    let mut rows: Vec<(u32, (u64, u64, i64))> = by_class.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .2.cmp(&a.1 .2).then(a.0.cmp(&b.0)));
+    let _ = writeln!(out, "By class, the {IDENTICAL_CLASS_ROWS} where keeping one of each would free the most:\n");
+    let _ = writeln!(out, "| Class | Instances | Copies | Distinct values copied | Freed by keeping one of each |\n|---|---|---|---|---|");
+    for (class, (n, values, freed)) in rows.iter().take(IDENTICAL_CLASS_ROWS) {
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} | {} |",
+            cell(c.class_name(*class)),
+            thousands(c.per_class.get(class).map_or(0, |v| v.0)),
+            thousands(*n),
+            thousands(*values),
+            bytes(*freed)
+        );
+    }
+    out.push('\n');
+    let _ = writeln!(out, "The {IDENTICAL_VALUE_ROWS} values whose copies would free the most, with one of the objects:\n");
+    let _ = writeln!(out, "| Object | Objects alike | Freed by keeping one | Fields |\n|---|---|---|---|");
+    for &(freed, n, first, _) in groups.iter().take(IDENTICAL_VALUE_ROWS) {
+        let fields = h.fields(first);
+        let mut shown: Vec<String> =
+            fields.iter().take(IDENTICAL_FIELDS).map(|(name, v)| format!("{name}={}", value_text(c, *v))).collect();
+        if fields.len() > IDENTICAL_FIELDS {
+            shown.push(format!("and {} more", fields.len() - IDENTICAL_FIELDS));
+        }
+        let _ = writeln!(out, "| {} | {} | {} | {} |", cell(&c.obj(first)), thousands(n as u64), bytes(freed), cell(&shown.join(", ")));
+    }
+    out.push('\n');
+}
+
+/// A field's value as Java writes it; a reference as the object (a string with its text), short.
+fn value_text(c: &Ctx, v: Value) -> String {
+    match v {
+        Value::Obj(None) => "null".to_string(),
+        Value::Obj(Some(x)) => match c.i.heap.filter(|h| h.class_name(x) == "java.lang.String").and_then(|h| h.string(x, FIELD_CHARS)) {
+            Some(text) => format!("\"{}\"", escape_controls(&text).replace('`', "'")),
+            None => format!("{} @ 0x{:x}", short_name(c.class_name(c.i.r.class_of[x as usize])), c.i.addrs[x as usize]),
+        },
+        Value::Prim(ty, bits) => match ty {
+            4 => (bits != 0).to_string(),
+            5 => format!("'{}'", escape_controls(&char::from_u32(bits as u32).unwrap_or('\u{fffd}').to_string())),
+            6 => f32::from_bits(bits as u32).to_string(),
+            7 => f64::from_bits(bits).to_string(),
+            8 => (bits as u8 as i8).to_string(),
+            9 => (bits as u16 as i16).to_string(),
+            10 => (bits as u32 as i32).to_string(),
+            _ => (bits as i64).to_string(),
+        },
+    }
+}
+
+/// A class name without its package.
+fn short_name(name: &str) -> &str {
+    let element = name.trim_end_matches("[]");
+    element.rfind('.').map_or(name, |k| &name[k + 1..])
 }
 
 /// MAT's Duplicate Classes: classes of the same name defined by more than one class loader.
