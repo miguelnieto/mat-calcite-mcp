@@ -266,14 +266,21 @@ impl<'a> Heap<'a> {
 
     /// The text of a `java.lang.String`, or of a `char[]`; at most `max` characters, then "...".
     pub fn string(&self, id: u32, max: usize) -> Option<String> {
-        let (value, coder) = if self.class_name(id) == "java.lang.String" {
+        // before JDK 7u6 a string is the slice offset..offset + count of its char[], which strings may share
+        let (value, coder, slice) = if self.class_name(id) == "java.lang.String" {
             let value = self.field_obj(id, "value")?;
             let coder = self.field(id, "coder").and_then(|v| v.int());
-            (value, coder)
+            let offset = self.field(id, "offset").and_then(|v| v.int());
+            let count = self.field(id, "count").and_then(|v| v.int());
+            (value, coder, offset.zip(count))
         } else {
-            (id, None)
+            (id, None, None)
         };
-        let (ty, bytes) = self.primitives(value)?;
+        let (ty, mut bytes) = self.primitives(value)?;
+        if let (Some((offset, count)), T_CHAR) = (slice, ty) {
+            let (from, to) = (offset.max(0) as usize * 2, (offset.max(0) + count.max(0)) as usize * 2);
+            bytes = bytes.get(from..to.min(bytes.len()))?;
+        }
         let text: String = match (ty, coder) {
             (T_CHAR, _) => char::decode_utf16(bytes.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).take(max + 1))
                 .map(|c| c.unwrap_or('\u{fffd}'))

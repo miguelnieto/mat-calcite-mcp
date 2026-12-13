@@ -2,9 +2,9 @@ package io.github.miguelnieto.matcalcitemcp.parse;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
 
 import org.eclipse.mat.collect.HashMapIntObject;
@@ -80,8 +80,6 @@ final class ObjectScan {
   /** Objects scanned per layout, and their exact total size (MAT adds these to the classes' instance counts). */
   final long[] countByLayout;
   final long[] bytesByLayout;
-  private final List<Worker> workers = new ArrayList<>();
-  private final ThreadLocal<Worker> worker = new ThreadLocal<>();
 
   ObjectScan(MappedDump dump, int idSize, AddressIndex index, LongIntMap layoutByClassAddress, Layout[] layouts,
       int[] primitiveArrayLayouts, ArraySizes sizes, long[] isClass, long[] isThreadWithLocals,
@@ -117,26 +115,17 @@ final class ObjectScan {
 
   /** Scans the pieces [starts[i], ends[i]) in parallel. Each piece must start at a record. */
   void scan(long[] starts, long[] ends) {
-    IntStream.range(0, starts.length).parallel().forEach(i -> worker().scan(starts[i], ends[i]));
-    for (Worker w : workers) {
+    // one worker per thread, in a map of this scan rather than a ThreadLocal: a ThreadLocal's values stay in the
+    // threads (the common pool's live on) after the scan, and each worker keeps this whole scan reachable
+    Map<Thread, Worker> workers = new ConcurrentHashMap<>();
+    IntStream.range(0, starts.length).parallel()
+        .forEach(i -> workers.computeIfAbsent(Thread.currentThread(), t -> new Worker()).scan(starts[i], ends[i]));
+    for (Worker w : workers.values()) {
       for (int l = 0; l < layouts.length; l++) {
         countByLayout[l] += w.count[l];
         bytesByLayout[l] += w.bytes[l];
       }
     }
-    workers.clear();
-  }
-
-  private Worker worker() {
-    Worker w = worker.get();
-    if (w == null) {
-      w = new Worker();
-      worker.set(w);
-      synchronized (workers) {
-        workers.add(w);
-      }
-    }
-    return w;
   }
 
   /** Stores an object MAT itself made the outbound references of (a class, or the system class loader). */

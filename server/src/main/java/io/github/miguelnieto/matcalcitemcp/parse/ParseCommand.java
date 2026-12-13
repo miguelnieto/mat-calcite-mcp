@@ -56,6 +56,9 @@ public final class ParseCommand {
   private static final Pattern INDEX_FILE = Pattern.compile("([A-Za-z0-9]{1,20}\\.)?index|threads"
       + "|inbound\\.index\\.([0-9]+\\.){1,2}log");
 
+  private static final String NO_REPORT = "No report: the heap report is written by the Rust indexer, which does not"
+      + " index this dump";
+
   /** The heap report the Rust indexer writes with --report, after the prefix. */
   static final String REPORT = "report.md";
 
@@ -205,6 +208,9 @@ public final class ParseCommand {
     Progress progress = new Progress(out);
     out.printf("Indexing %s (%,d bytes)%n", dump, dump.length());
     String reason = FastParser.reasonForMat(dump);
+    if (report && reason != null) {
+      out.println(NO_REPORT);
+    }
     if (reason == null) {
       try (Lock lock = Lock.take(dump, prefix)) {
         if (rust != null) {
@@ -214,6 +220,9 @@ public final class ParseCommand {
             return;
           } catch (RustIndexer.Unsupported e) {
             out.println("Using the Java parser, because the Rust indexer does not handle the dump: " + e.getMessage());
+            if (report) {
+              out.println(NO_REPORT);
+            }
           }
         }
         try {

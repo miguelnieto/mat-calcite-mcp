@@ -170,7 +170,6 @@ public class ParseCommandTests {
     }
     ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
     try {
-      long heap = snapshot.getSnapshotInfo().getUsedHeapSize();
       // the system properties as MAT reads them, and the threads with their names, states and stacks
       IClass system = snapshot.getClassesByName("java.lang.System", false).iterator().next();
       IObject props = (IObject) system.resolveValue("props");
@@ -181,45 +180,78 @@ public class ParseCommandTests {
       Assert.assertTrue(report, report.contains("| `java.lang.Thread` @ 0x7bfe63df0 \"main\" | RUNNABLE | no | "));
       Assert.assertTrue(report, report.contains("### Thread `java.lang.Thread` @ 0x7bfe63df0 \"main\""));
       Assert.assertTrue(report, report.contains("at java.lang.OutOfMemoryError.<init>()V (OutOfMemoryError.java:48)"));
-      Assert.assertTrue(report, report.contains("| Used heap (reachable objects) | " + bytes(heap)));
-      int[] top = snapshot.getImmediateDominatedIds(-1);
-      int k = 0;
-      int rank = 1;
-      for (; k < top.length && snapshot.getRetainedHeapSize(top[k]) > heap * 10 / 100; k++, rank++) {
-        String suspect = "### Suspect " + rank + ": one instance retains "
-            + bytes(snapshot.getRetainedHeapSize(top[k]));
-        Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
-        Assert.assertTrue(report, report.contains("- Object: " + label(snapshot, top[k])));
-      }
-      Assert.assertTrue("the sample has single-object suspects", k > 0);
-      Map<String, long[]> groups = new TreeMap<>();
-      for (int i = k; i < top.length; i++) {
-        long[] g = groups.computeIfAbsent(snapshot.getClassOf(top[i]).getName(), c -> new long[2]);
-        g[0]++;
-        g[1] += snapshot.getRetainedHeapSize(top[i]);
-      }
-      int classSuspects = 0;
-      for (Map.Entry<String, long[]> g : groups.entrySet()) {
-        if (g.getValue()[1] > heap * 10 / 100) {
-          classSuspects++;
-          String suspect = String.format(Locale.ROOT, ": %,d instances of `%s` retain %s", g.getValue()[0],
-              g.getKey(), bytes(g.getValue()[1]));
-          Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
-        }
-      }
-      Assert.assertEquals(report, rank - 1 + classSuspects, report.split("\n### Suspect ", -1).length - 1);
-      for (int x : top) {
-        long retained = snapshot.getRetainedHeapSize(x);
-        if (retained <= heap / 100) {
-          break;
-        }
-        String row = "| " + label(snapshot, x) + " | " + bytes(snapshot.getHeapSize(x)) + " | " + bytes(retained)
-            + " |";
-        Assert.assertTrue(row + "\n" + report, report.contains(row));
-      }
+      assertReportMatchesMat(report, snapshot);
     } finally {
       SnapshotFactory.dispose(snapshot);
     }
+  }
+
+  /**
+   * The HPROF dumps of MAT's own tests (plugins/org.eclipse.mat.tests/dumps of a MAT checkout, from the system property
+   * {@code mat.test.dumps}): JDK 5 to 9, 32 and 64 bit, with and without compressed references, written by the JVM
+   * and by the hprof agent. The tests that use them are skipped when the folder is missing.
+   */
+  private static File matTestDumps() {
+    File dir = new File(System.getProperty("mat.test.dumps", ""));
+    Assume.assumeTrue("no MAT test dumps at " + dir, dir.isDirectory());
+    return dir;
+  }
+
+  /** The dumps of MAT's tests that hold one HPROF dump, uncompressed. */
+  private static final List<String> MAT_SINGLE_DUMPS = List.of("oracle_jdk7_21_x64.hprof", "oracle_jdk8_05_x64.hprof",
+      "oracle_jdk9_01_x64.hprof", "sun_jdk5_13_x32.hprof", "sun_jdk5_64bit.hprof", "sun_jdk6_18_x32.hprof",
+      "sun_jdk6_18_x64.hprof", "sun_jdk6_30_x64_compressedOops.hprof", "sun_jdk6_30_x64_nocompressedOops.hprof",
+      "sun_jdk6_32bit.hprof");
+
+  @Test
+  public void matTestDumpsGetTheIndexesMatBuilds() throws Exception {
+    File dir = matTestDumps();
+    for (String name : MAT_SINGLE_DUMPS) {
+      compareWithMatIn(name + "/java/", new File(dir, name));
+    }
+  }
+
+  /** And through the Rust indexer, whose report has MAT's suspects. */
+  @Test
+  public void matTestDumpsGetTheIndexesMatBuildsWithTheRustIndexer() throws Exception {
+    String rust = rustIndexer();
+    File dir = matTestDumps();
+    for (String name : MAT_SINGLE_DUMPS) {
+      File dump = compareWithMatIn(name + "/rust/", new File(dir, name), "--rust", rust, "--report");
+      String report = Files.readString(Path.of(prefix(dump) + "report.md"));
+      ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
+      try {
+        assertReportMatchesMat(report, snapshot);
+      } finally {
+        SnapshotFactory.dispose(snapshot);
+      }
+    }
+  }
+
+  /**
+   * A file of two dumps (the hprof agent's) and a gzipped dump are not for the Rust indexer: it says so, and the Java
+   * side goes on as without it, with no report. MAT itself needs to be told which of two dumps to open.
+   */
+  @Test
+  public void rustIndexerLeavesDumpsItDoesNotHandleToTheOtherParsers() throws Exception {
+    String rust = rustIndexer();
+    File dir = matTestDumps();
+    File two = copy(new File(dir, "oracle_jdk7_21_hprofagent.hprof"), "two");
+    Run run = parse("--rust", rust, "--report", two.getAbsolutePath());
+    Assert.assertEquals(run.out + run.err, 1, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("the Rust indexer does not handle the dump: the file holds 2 heap dumps"));
+    Assert.assertTrue(run.out, run.out.contains("No report: "));
+    Assert.assertTrue(run.err, run.err.contains("2 heap dumps found"));
+    Assert.assertEquals(Map.of(two.getName(), two.lastModified()).keySet(),
+        files(two.getParentFile()).keySet().stream().filter(n -> !n.endsWith(".log.index"))
+            .collect(java.util.stream.Collectors.toSet()));
+
+    File gzipped = copy(new File(dir, "openjdk_jdk11_04_x64.hprof.gz"), "gzipped");
+    run = parse("--rust", rust, "--report", gzipped.getAbsolutePath());
+    Assert.assertEquals(run.out + run.err, 0, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("with MAT's parser"));
+    Assert.assertTrue(run.out, run.out.contains("No report: "));
+    Assert.assertFalse(run.out, run.out.contains("Report: "));
   }
 
   /** An object that a leak test keeps many of. */
@@ -258,30 +290,7 @@ public class ParseCommandTests {
     String report = Files.readString(Path.of(prefix(dump) + "report.md"));
     ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
     try {
-      IResult result = SnapshotQuery.lookup("find_leaks", snapshot).setArgument("threshold_percent", 10)
-          .execute(new VoidProgressListener());
-      IResultTable table = (IResultTable) result;
-      List<ContextProvider> contexts = table.getResultMetaData().getContextProviders();
-      boolean sawGroup = false;
-      for (int i = 0; i < table.getRowCount(); i++) {
-        Object row = table.getRow(i);
-        IContextObject suspect = contexts.get(0).getContext(row);
-        IContextObject point = contexts.get(1).getContext(row);
-        boolean group = suspect instanceof IContextObjectSet set && set.getObjectIds().length > 1;
-        if (group) {
-          sawGroup = true;
-          // the context of a class suspect is its class: its instances are the set
-          String className = snapshot.getClassOf(((IContextObjectSet) suspect).getObjectIds()[0]).getName();
-          Assert.assertTrue(className + "\n" + report, report.contains(" instances of `" + className + "` retain "));
-          String expected = point == null || point.getObjectId() < 0 ? "Accumulation point: none"
-              : "Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
-          Assert.assertTrue(expected + "\n" + report, report.contains(expected));
-        } else if (point != null && point.getObjectId() >= 0 && point.getObjectId() != suspect.getObjectId()) {
-          String expected = "- Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
-          Assert.assertTrue(expected + "\n" + report, report.contains(expected));
-        }
-      }
-      Assert.assertTrue("MAT finds the items as a class suspect:\n" + report, sawGroup);
+      assertReportMatchesMat(report, snapshot);
       Assert.assertTrue(report, report.contains("instances of `" + LeakItem.class.getName() + "` retain "));
       Assert.assertTrue(report, report.contains("— on the path of 1,000 instances"));
     } finally {
@@ -301,6 +310,108 @@ public class ParseCommandTests {
       }
     }
     throw new AssertionError("no property " + key);
+  }
+
+  /**
+   * The report's numbers are MAT's: used heap, the suspects of find_leaks at 10% (single objects with their retained
+   * size, classes with their instance count and retained size) and their accumulation points, and the biggest objects
+   * of top_consumers (over 1%).
+   */
+  private static void assertReportMatchesMat(String report, ISnapshot snapshot) throws Exception {
+    for (String section : List.of("## Overview", "## Leak suspects", "## Top consumers", "## Class histogram",
+        "## Threads")) {
+      Assert.assertTrue(section, report.contains("\n" + section + "\n"));
+    }
+    long heap = snapshot.getSnapshotInfo().getUsedHeapSize();
+    Assert.assertTrue(report, report.contains("| Used heap (reachable objects) | " + bytes(heap)));
+    int[] top = snapshot.getImmediateDominatedIds(-1);
+    int k = 0;
+    int rank = 1;
+    for (; k < top.length && snapshot.getRetainedHeapSize(top[k]) > heap * 10 / 100; k++, rank++) {
+      String suspect = "### Suspect " + rank + ": one instance retains " + bytes(snapshot.getRetainedHeapSize(top[k]));
+      Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
+      Assert.assertTrue(report, report.contains("- Object: " + label(snapshot, top[k])));
+    }
+    Map<String, long[]> groups = new TreeMap<>();
+    for (int i = k; i < top.length; i++) {
+      long[] g = groups.computeIfAbsent(snapshot.getClassOf(top[i]).getName(), c -> new long[2]);
+      g[0]++;
+      g[1] += snapshot.getRetainedHeapSize(top[i]);
+    }
+    int classSuspects = 0;
+    for (Map.Entry<String, long[]> g : groups.entrySet()) {
+      if (g.getValue()[1] > heap * 10 / 100) {
+        classSuspects++;
+        String suspect = String.format(Locale.ROOT, ": %,d instances of `%s` retain %s", g.getValue()[0],
+            g.getKey(), bytes(g.getValue()[1]));
+        Assert.assertTrue(suspect + "\n" + report, report.contains(suspect));
+      }
+    }
+    Assert.assertEquals(report, rank - 1 + classSuspects, report.split("\n### Suspect ", -1).length - 1);
+    for (int x : top) {
+      long retained = snapshot.getRetainedHeapSize(x);
+      if (retained <= heap / 100) {
+        break;
+      }
+      String row = "| " + label(snapshot, x) + " | " + bytes(snapshot.getHeapSize(x)) + " | " + bytes(retained)
+          + " |";
+      Assert.assertTrue(row + "\n" + report, report.contains(row));
+    }
+
+    // the accumulation points of MAT's find_leaks
+    IResult result = SnapshotQuery.lookup("find_leaks", snapshot).setArgument("threshold_percent", 10)
+        .execute(new VoidProgressListener());
+    if (!(result instanceof IResultTable table)) {
+      Assert.assertTrue(report, report.contains("No suspect: "));
+      return;
+    }
+    List<ContextProvider> contexts = table.getResultMetaData().getContextProviders();
+    Assert.assertEquals(report, table.getRowCount(), report.split("\n### Suspect ", -1).length - 1);
+    for (int i = 0; i < table.getRowCount(); i++) {
+      Object row = table.getRow(i);
+      IContextObject suspect = contexts.get(0).getContext(row);
+      IContextObject point = contexts.get(1).getContext(row);
+      if (suspect instanceof IContextObjectSet set && set.getObjectIds().length > 1) {
+        // the context of a class suspect is its class: its instances are the set
+        String className = snapshot.getClassOf(set.getObjectIds()[0]).getName();
+        Assert.assertTrue(className + "\n" + report, report.contains(" instances of `" + className + "` retain "));
+        String expected = point == null || point.getObjectId() < 0 ? "Accumulation point: none"
+            : "Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
+        Assert.assertTrue(expected + "\n" + report, report.contains(expected));
+      } else if (point != null && point.getObjectId() >= 0 && point.getObjectId() != suspect.getObjectId()) {
+        String expected = "- Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
+        Assert.assertTrue(expected + "\n" + report, report.contains(expected));
+      }
+    }
+  }
+
+  /**
+   * A name as the report writes it, from MAT's text: MAT writes every character outside printable ASCII as \\unnnn,
+   * the report only control characters (and backquotes as quotes), and cuts a name at 80 characters, then "...".
+   */
+  private static String reportText(String mat) {
+    StringBuilder chars = new StringBuilder();
+    java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\\\u([0-9a-f]{4})").matcher(mat);
+    int at = 0;
+    while (m.find()) {
+      chars.append(mat, at, m.start()).append((char) Integer.parseInt(m.group(1), 16));
+      at = m.end();
+    }
+    chars.append(mat.substring(at));
+    String text = chars.toString();
+    boolean cut = text.endsWith("...") && text.codePointCount(0, text.length() - 3) > 80;
+    if (text.codePointCount(0, text.length()) > 80 && !text.endsWith("...") || cut) {
+      text = text.substring(0, text.offsetByCodePoints(0, 80)) + "...";
+    }
+    StringBuilder out = new StringBuilder();
+    text.codePoints().forEach(c -> {
+      if (Character.isISOControl(c)) {
+        out.append(String.format("\\u%04x", c));
+      } else {
+        out.appendCodePoint(c == '`' ? '\'' : c);
+      }
+    });
+    return out.toString();
   }
 
   /** Bytes as the report writes them: "1,234 B", and above 1 KiB the binary unit too. */
@@ -327,10 +438,13 @@ public class ParseCommandTests {
       return "class `" + c.getName() + "` @ " + address;
     }
     String label = "`" + o.getClazz().getName() + "` @ " + address;
+    String name = null;
     if (o.getClazz().doesExtend("java.lang.Thread") || o.getClazz().getName().equals("java.lang.String")) {
-      label += " \"" + o.getClassSpecificName() + "\"";
+      name = o.getClassSpecificName();
+    } else if (o.getClazz().doesExtend("java.lang.ClassLoader") && o.resolveValue("name") instanceof IObject n) {
+      name = n.getClassSpecificName();
     }
-    return label;
+    return name == null || name.isEmpty() ? label : label + " \"" + reportText(name) + "\"";
   }
 
   @Test
@@ -400,8 +514,13 @@ public class ParseCommandTests {
   }
 
   private void compareWithMat(File original, String... options) throws Exception {
-    File byMat = copy(original, "mat");
-    File byCommand = copy(original, "command");
+    compareWithMatIn("", original, options);
+  }
+
+  /** Compares, in the folder {@code folder} of the test directory; returns the dump the command indexed. */
+  private File compareWithMatIn(String folder, File original, String... options) throws Exception {
+    File byMat = copy(original, folder + "mat");
+    File byCommand = copy(original, folder + "command");
 
     // MAT's own parse
     SnapshotFactory.dispose(SnapshotFactory.openSnapshot(byMat, new HashMap<>(), new VoidProgressListener()));
@@ -417,8 +536,12 @@ public class ParseCommandTests {
     String matPrefix = prefix(byMat);
     String commandPrefix = prefix(byCommand);
     for (String suffix : SAME_BYTES) {
-      Assert.assertArrayEquals(suffix, Files.readAllBytes(Path.of(matPrefix + suffix)),
-          Files.readAllBytes(Path.of(commandPrefix + suffix)));
+      // a dump without stack traces has no threads file
+      Assert.assertEquals(suffix, Files.exists(Path.of(matPrefix + suffix)), Files.exists(Path.of(commandPrefix + suffix)));
+      if (Files.exists(Path.of(matPrefix + suffix))) {
+        Assert.assertArrayEquals(suffix, Files.readAllBytes(Path.of(matPrefix + suffix)),
+            Files.readAllBytes(Path.of(commandPrefix + suffix)));
+      }
     }
     Map<String, Long> before = files(byCommand.getParentFile());
     Assert.assertFalse(before.toString(), before.keySet().stream().anyMatch(n -> n.contains("tmp")
@@ -444,6 +567,7 @@ public class ParseCommandTests {
     } finally {
       SnapshotFactory.dispose(expected);
     }
+    return byCommand;
   }
 
   /** The two snapshots must give the same answers, object by object. */

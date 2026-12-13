@@ -110,7 +110,7 @@ impl Ctx<'_, '_> {
         } else {
             let base = format!("`{}` @ 0x{addr:x}", self.class_name(self.i.r.class_of[id as usize]));
             match self.name(id) {
-                Some(name) => format!("{base} \"{}\"", name.replace('\n', "\\n").replace('`', "'")),
+                Some(name) => format!("{base} \"{}\"", escape_controls(&name).replace('`', "'")),
                 None => base,
             }
         }
@@ -163,7 +163,8 @@ impl Ctx<'_, '_> {
             .into_iter()
             .filter_map(|(k, v)| {
                 let key = h.string(k?, PROPERTY_CHARS)?;
-                let value = v.and_then(|v| h.string(v, PROPERTY_CHARS)).unwrap_or_default();
+                // as MAT shows a value that is null or not in the dump
+                let value = v.and_then(|v| h.string(v, PROPERTY_CHARS)).unwrap_or_else(|| "<null>".to_string());
                 Some((key, value))
             })
             .collect();
@@ -199,8 +200,28 @@ impl Ctx<'_, '_> {
         if self.total == 0 {
             return "0%".to_string();
         }
-        format!("{:.1}%", b as f64 * 100.0 / self.total as f64)
+        format!("{}%", one_decimal(b as f64 * 100.0 / self.total as f64))
     }
+}
+
+/// Control characters as MAT writes unprintable ones, `\u000a`, so that a name stays on one line of a table.
+fn escape_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{:04x}", unit);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A number with one decimal, a half rounded up (Rust's `{:.1}` rounds 9.25 to 9.2, to even).
+fn one_decimal(v: f64) -> String {
+    format!("{:.1}", (v * 10.0).round() / 10.0)
 }
 
 /// Bytes with thousands separators and in binary units: "1,234,567 (1.2 MiB)".
@@ -218,7 +239,7 @@ fn bytes(b: i64) -> String {
     if unit.is_empty() {
         format!("{} B", thousands(b))
     } else {
-        format!("{} B ({v:.1} {unit})", thousands(b))
+        format!("{} B ({} {unit})", thousands(b), one_decimal(v))
     }
 }
 
@@ -340,7 +361,7 @@ fn overview(c: &Ctx, out: &mut String) {
     let _ = writeln!(out, "| Threads with a stack | {} |", thousands(i.dump.traces.len().saturating_sub(1) as u64));
     let props = c.system_properties();
     if let Some(props) = &props {
-        let get = |k: &str| props.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        let get = |k: &str| props.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str()).filter(|v| *v != "<null>");
         let join = |keys: &[&str]| keys.iter().filter_map(|k| get(k)).collect::<Vec<_>>().join(" ");
         for (label, keys) in [
             ("Java", &["java.vm.name", "java.runtime.version"][..]),
@@ -658,7 +679,7 @@ fn common_path_text(c: &Ctx, common: &CommonPath, out: &mut String) {
     if common.steps.is_empty() {
         let _ = writeln!(
             out,
-            "No common path: no GC root holds more than {:.0}% of them, so there is no accumulation point.\n",
+            "Accumulation point: none. There is no common path: no GC root holds more than {:.0}% of them.\n",
             GROUP_RATIO * 100.0
         );
         return;
@@ -818,10 +839,11 @@ fn composition(c: &Ctx, by_class: &HashMap<u32, (u64, i64)>, retained: i64, what
         let share = if retained > 0 { shallow as f64 * 100.0 / retained as f64 } else { 0.0 };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {} | {share:.1}% |",
+            "| `{}` | {} | {} | {}% |",
             cell(c.class_name(**class)),
             thousands(count),
-            bytes(shallow)
+            bytes(shallow),
+            one_decimal(share)
         );
     }
     if rows.len() > COMPOSITION_ROWS {

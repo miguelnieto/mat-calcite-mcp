@@ -91,6 +91,8 @@ pub fn open(data: &[u8]) -> Res<Dump<'_>> {
     let (mut prev_time, mut wrap) = (0u64, 0u64);
     let mut found = false;
     let mut dumps = 0;
+    // reported after the loop, so that a file of several dumps says so
+    let mut late_names = false;
     while !c.done() {
         let at = c.pos as u64;
         let tag = c.u1()?;
@@ -106,7 +108,7 @@ pub fn open(data: &[u8]) -> Res<Dump<'_>> {
         let body = c.take(len).map_err(|_| bad(format!("the record at offset {at} runs past the end of the file (truncated dump?)")))?;
         let mut b = Cur::new(body, id_size);
         if found && matches!(tag, 0x01 | 0x02 | 0x03) {
-            return Err(unsupported("names or classes defined after the heap dump started"));
+            late_names = true;
         }
         match tag {
             0x01 => {
@@ -167,7 +169,10 @@ pub fn open(data: &[u8]) -> Res<Dump<'_>> {
         return Err(bad("the file holds no heap dump"));
     }
     if dumps > 1 {
-        return Err(unsupported("the file holds several heap dumps"));
+        return Err(unsupported(&format!("the file holds {dumps} heap dumps")));
+    }
+    if late_names {
+        return Err(unsupported("names or classes defined after the heap dump started"));
     }
     Ok(dump)
 }
