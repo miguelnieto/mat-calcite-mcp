@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- The heap report's common path of a class suspect, and so its accumulation point, could differ from MAT's: it
+  searched the paths of 1,000 of the instances, one at a time, backwards from each. It now finds them as MAT does,
+  all at once, forward from the GC roots, so among equally short paths it takes the one MAT takes.
 - `--query --out` printed `?` for an arrow in its progress line with Java 17 on Windows.
 
 ## [0.3.0] - 2026-12-13

@@ -168,6 +168,11 @@ impl<'a> Heap<'a> {
         self.data.get(at..)
     }
 
+    /// The class (new id) of an object.
+    pub fn class_id_of(&self, id: u32) -> u32 {
+        self.r.class_of[id as usize]
+    }
+
     /// The class name of an object.
     pub fn class_name(&self, id: u32) -> &str {
         self.names.get(&self.r.class_of[id as usize]).copied().unwrap_or("?")
@@ -176,6 +181,11 @@ impl<'a> Heap<'a> {
     /// Whether the object's class is `name` or a subclass of it.
     pub fn is_instance_of(&self, id: u32, name: &str) -> bool {
         self.superclasses(self.r.class_of[id as usize]).any(|n| n == name)
+    }
+
+    /// The classes (new ids) that are `name` or a subclass of it.
+    pub fn classes_instance_of(&self, name: &str) -> std::collections::HashSet<u32> {
+        self.names.keys().copied().filter(|&k| self.superclasses(k).any(|n| n == name)).collect()
     }
 
     /// The class's name, then its superclasses' names.

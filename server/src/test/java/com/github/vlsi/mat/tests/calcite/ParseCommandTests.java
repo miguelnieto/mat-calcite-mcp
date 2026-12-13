@@ -342,7 +342,7 @@ public class ParseCommandTests {
     try {
       assertReportMatchesMat(report, snapshot);
       Assert.assertTrue(report, report.contains("instances of `" + LeakItem.class.getName() + "` retain "));
-      Assert.assertTrue(report, report.contains("— on the path of 1,000 instances"));
+      Assert.assertTrue(report, report.contains("— on the path of 200,000 instances"));
     } finally {
       SnapshotFactory.dispose(snapshot);
     }
