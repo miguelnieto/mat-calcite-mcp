@@ -6,6 +6,10 @@
 
 - Dependabot alerts now cover the Java libraries of the jar too: the Build workflow sends the resolved Gradle
   dependencies to GitHub's dependency graph, which until now held only the Rust indexer's and the workflows'.
+- The build runs on Gradle 8.14.4, which fixes CVE-2026-22816 and CVE-2026-22865 (Gradle could resolve a dependency
+  from the next repository when one did not answer or its host was unknown); the first alerts Dependabot raised once
+  it saw the Gradle build. They concern building the project, not the jar, and the build's dependency verification
+  already rejected a file whose checksum differs. The wrapper now also checks the Gradle download's SHA-256.
 
 ## [0.4.0] - 2026-12-13
 
