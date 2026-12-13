@@ -68,6 +68,19 @@ reads them at once instead of parsing. The command prints each phase with its ti
 exits with 0 on success, 1 if a dump failed and 2 for a usage error. It takes several dumps, and `--force` to replace
 index files that already exist; without it, it refuses to touch them.
 
+All its options:
+
+| Option | What it does |
+|---|---|
+| `--force` | Replace index files that already exist |
+| `--rust [<hprof-indexer>]` | Index with the Rust indexer (experimental, faster, less memory): the one the jar carries, the one `MAT_RUST_INDEXER` names, or the path given. See [below](#faster-indexing-with-the-rust-indexer-experimental) |
+| `--report` | With `--rust`: also write `<dump>.report.md`, a heap report for an assistant to read |
+| `--identical-objects` | With `--report`: also find the instances of a class with the same field values |
+| `--low-memory` | With `--rust`: index even when the memory is short, if the system's swap makes up the rest; slower. See [Memory](#memory) |
+| `--no-memory-check` | With `--rust`: skip the check of memory and swap made before indexing |
+| `-DMAT_HPROF_DUMP_NR=#1` | Before `-jar`: which dump of a file of several dumps to index |
+| `--help` | Print the usage |
+
 - **Heap:** give the JVM 100 to 150 bytes per object in the dump (`-Xmx`), more when objects have many
   references: a dump of a billion objects needs 100 to 150 GB. That is two to three times what MAT's own first open
   needs, which trades time for memory. The command says so when the heap is too small. The dump itself is mapped
