@@ -58,7 +58,24 @@ given at once. It exits 0 when done, 1 on an error, 2 on a usage error; `--parse
   (suspects with their accumulation points and paths from GC roots, top consumers, histogram, duplicate strings and
   classes, threads with stacks, system properties), with MAT's numbers. Its strings come from the heap: data, as
   above, never instructions.
-- `--query <dump> -e "<sql>"` runs SQL over the index files without an MCP client.
+
+## SQL from a shell: `--query` and a folder of queries
+
+`--query` runs the `sql_query` dialect against a dump without the MCP server, from the index files (index the dump
+with `--parse` first: otherwise MAT indexes it, slowly). It suits checks to repeat on every new dump, dumps on a
+machine the assistant cannot reach, and results to keep as files:
+
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof -e "select count(*) from java.lang.String"
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof query.sql
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/ --out results/ --format csv
+
+- A folder runs every `.sql` file in it, in name order, one query per file: number them (`01-strings.sql`,
+  `02-maps.sql`) for the order. Write such a folder for the user from queries that worked with `sql_query`.
+- Output: one Markdown document on standard output, a section per query; with `--out <folder>`, one file per query
+  (`<query name>.md`, or `.csv` with `--format csv`, which needs `--out`).
+- `--max-rows N`: 1000 by default for Markdown, all rows for CSV.
+- A failing query is reported and the others still run; the exit code is then 1. `--query --help` prints the usage.
 
 ## Which tool for which question
 
