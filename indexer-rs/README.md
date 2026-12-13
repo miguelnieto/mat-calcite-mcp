@@ -158,7 +158,17 @@ retained sizes, which `--model` computes anyway), and does not raise the peak me
 suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump; another builds a
 class suspect in the test JVM and checks every accumulation point against MAT's `find_leaks`.
 
-Next: compare with MAT's report on large dumps, and time MAT's report runs.
+Compared with MAT 1.16's own reports (`ParseHeapDump.sh <dump> org.eclipse.mat.api:suspects
+org.eclipse.mat.api:overview`, 8 GB heap), run on the same index files so that MAT does not parse again:
+
+| Dump | MAT: both reports, including reopening the dump | `--report` |
+|---|---|---|
+| orderly40m (40 M objects) | 36 s | 0.9 s |
+| random28m (20.5 M reachable) | 34 s | 0.7 s |
+
+On orderly40m MAT's suspect is the same: the main thread retains 1,219,912,968 bytes, accumulated in a
+`java.lang.Object[]`, with the same objects and sizes by class. MAT's report time grows with the dump (its queries read
+the index files back object by object), so the gap on a 60 GB dump should be larger; that is still to be measured.
 
 ## MAT rules it reproduces
 
