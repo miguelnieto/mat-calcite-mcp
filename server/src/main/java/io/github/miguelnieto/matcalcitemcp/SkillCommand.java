@@ -11,18 +11,22 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * {@code --skill} and {@code --install-skill}: the Claude Code skill this jar carries
- * ({@code skills/mat-heap-analysis/SKILL.md} of the repository, as built with it), printed or written where Claude Code
- * looks for skills, so that the skill matches the jar. Its {@code <version>} placeholders become the jar's version,
- * which makes its commands ready to run.
+ * {@code --skill} and {@code --install-skill}: the Claude Code skill this jar carries ({@code skills/mat-heap-analysis}
+ * of the repository as built with it: {@code SKILL.md} and the long guide it points to), printed or written where
+ * Claude Code looks for skills, so that the skill matches the jar. Their {@code <version>} placeholders become the
+ * jar's version, which makes their commands ready to run.
  */
 public final class SkillCommand {
   public static final String PRINT = "--skill";
   public static final String INSTALL = "--install-skill";
   static final String NAME = "mat-heap-analysis";
-  static final String RESOURCE = "/skills/" + NAME + "/SKILL.md";
+  /** The skill's files, SKILL.md first; the tests check that they are those of the repository's folder. */
+  public static final List<String> FILES = List.of("SKILL.md", "querying.md");
 
   private static final String USAGE = String.join(System.lineSeparator(),
       "usage: java -jar mat-calcite-mcp.jar --skill",
@@ -31,8 +35,10 @@ public final class SkillCommand {
       "The Claude Code skill for heap dump analysis with this server, as this jar's version has it.",
       "",
       "  --skill          print its SKILL.md",
-      "  --install-skill  write it to <skills folder>/" + NAME + "/SKILL.md, replacing an older one;",
-      "                   the folder is ~/.claude/skills by default (a project's .claude/skills for one project)");
+      "  --install-skill  write its files (" + String.join(", ", FILES) + ") to <skills folder>/" + NAME + "/,",
+      "                   replacing older ones; the folder is ~/.claude/skills by default (a project's",
+      "                   .claude/skills for one project). With Docker, mount the folder:",
+      "                   docker run --rm --user \"$(id -u):$(id -g)\" -v ~/.claude/skills:/skills <image> --install-skill /skills");
 
   private SkillCommand() {
   }
@@ -55,39 +61,45 @@ public final class SkillCommand {
       err.println(USAGE);
       return 2;
     }
-    String skill;
+    Map<String, String> files = new LinkedHashMap<>();
     try {
-      skill = skill();
+      for (String name : install ? FILES : FILES.subList(0, 1)) {
+        files.put(name, file(name));
+      }
     } catch (IOException e) {
       err.println("error: " + e.getMessage());
       return 1;
     }
     if (!install) {
-      out.print(skill);
+      out.print(files.get(FILES.get(0)));
       out.flush();
       return 0;
     }
-    Path folder = args.length > 1 ? Paths.get(args[1])
-        : Paths.get(System.getProperty("user.home"), ".claude", "skills");
-    Path file = folder.resolve(NAME).resolve("SKILL.md");
-    try {
-      boolean replaced = Files.exists(file);
-      Files.createDirectories(file.getParent());
-      Files.write(file, skill.getBytes(StandardCharsets.UTF_8));
-      out.println((replaced ? "Replaced " : "Installed ") + "the " + NAME + " skill: " + file.toAbsolutePath());
-      return 0;
-    } catch (IOException e) {
-      err.println("error: cannot write " + file + ": " + e);
-      return 1;
+    Path folder = (args.length > 1 ? Paths.get(args[1])
+        : Paths.get(System.getProperty("user.home"), ".claude", "skills")).resolve(NAME);
+    boolean replaced = Files.exists(folder.resolve(FILES.get(0)));
+    for (Map.Entry<String, String> f : files.entrySet()) {
+      Path file = folder.resolve(f.getKey());
+      try {
+        Files.createDirectories(folder);
+        Files.write(file, f.getValue().getBytes(StandardCharsets.UTF_8));
+      } catch (IOException e) {
+        err.println("error: cannot write " + file + ": " + e);
+        return 1;
+      }
     }
+    out.println((replaced ? "Replaced " : "Installed ") + "the " + NAME + " skill (" + String.join(", ", FILES)
+        + "): " + folder.toAbsolutePath());
+    return 0;
   }
 
-  /** The skill, with the jar's version for {@code <version>}. */
-  static String skill() throws IOException {
+  /** A file of the skill, with the jar's version for {@code <version>}. */
+  static String file(String name) throws IOException {
+    String resource = "/skills/" + NAME + "/" + name;
     String text;
-    try (InputStream in = SkillCommand.class.getResourceAsStream(RESOURCE)) {
+    try (InputStream in = SkillCommand.class.getResourceAsStream(resource)) {
       if (in == null) {
-        throw new IOException("this jar carries no skill (" + RESOURCE + ")");
+        throw new IOException("this jar does not carry the skill's " + resource);
       }
       text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }

@@ -264,19 +264,20 @@ calls: find the biggest maps with `sql_query`, then ask `path_to_gc_roots` why o
 
 ### Guides for the assistant
 
-- [`docs/querying.md`](docs/querying.md): the SQL dialect, the table functions, the Calcite features that work
+- [`skills/mat-heap-analysis/querying.md`](skills/mat-heap-analysis/querying.md): the SQL dialect, the table functions, the Calcite features that work
   (`QUALIFY`, `ASOF JOIN`, window frames, bitwise operators) and those that don't, and investigation recipes. Every
   query in it was run against a real dump.
-- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): the same as a short Claude Code skill, with the
-  commands to index a large dump and to run SQL from a shell. The jar carries the skill of its own version, with
-  that version in its commands, and installs it where Claude Code loads it when you ask about a heap dump:
+- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): a Claude Code skill, `SKILL.md`, which says which
+  tool answers which question and gives the commands to index a large dump and to run SQL from a shell, with the
+  long guide above next to it for the assistant to read when it needs the details. The jar carries both files of its
+  own version, with that version in their commands, and installs them where Claude Code loads them when you ask
+  about a heap dump:
 
       java -jar mat-calcite-mcp-<version>.jar --install-skill                 # to ~/.claude/skills
       java -jar mat-calcite-mcp-<version>.jar --install-skill .claude/skills  # for one project
-      docker run --rm ghcr.io/miguelnieto/mat-calcite-mcp:<version> --skill > SKILL.md
+      docker run --rm --user "$(id -u):$(id -g)" -v ~/.claude/skills:/skills ghcr.io/miguelnieto/mat-calcite-mcp:<version> --install-skill /skills
 
-  `--skill` prints it; with Docker, put the printed file in `~/.claude/skills/mat-heap-analysis/`. Installing it
-  again replaces it, so do so after an upgrade.
+  Installing again replaces them, so do so after an upgrade. `--skill` prints `SKILL.md` alone.
 
 ### Files it writes
 
