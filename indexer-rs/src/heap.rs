@@ -66,6 +66,8 @@ pub struct Heap<'a> {
     supers: HashMap<u32, Vec<&'a str>>,
     /// Static fields by class name and field name.
     statics: HashMap<(&'a str, String), Value>,
+    /// Each class object's own references: static fields, superclass and loader, by class id.
+    class_refs: HashMap<u32, Vec<(String, u32)>>,
     /// Whether UTF-16 strings (`byte[]` with coder 1) are big-endian, as `java.lang.StringUTF16.HI_BYTE_SHIFT` says.
     utf16_big_endian: bool,
 }
@@ -77,6 +79,7 @@ impl<'a> Heap<'a> {
         let mut layouts = HashMap::new();
         let mut statics = HashMap::new();
         let mut supers = HashMap::new();
+        let mut class_refs = HashMap::new();
         for c in &model.classes {
             let id = r.new_id[c.id as usize];
             if id == u32::MAX {
@@ -100,14 +103,25 @@ impl<'a> Heap<'a> {
             }
             layouts.insert(id, layout);
             supers.insert(id, chain);
+            let mut refs = Vec::new();
             for s in &c.dump.statics {
                 let v = if s.ty == T_OBJECT { Value::Obj(id_of(s.value)) } else { Value::Prim(s.ty, s.value) };
+                if let Value::Obj(Some(x)) = v {
+                    refs.push((dump.string(s.name), x));
+                }
                 statics.insert((c.name.as_str(), dump.string(s.name)), v);
             }
+            if let Some(x) = id_of(c.dump.super_addr) {
+                refs.push(("<super>".to_string(), x));
+            }
+            if let Some(x) = id_of(c.loader).or_else(|| (c.loader == 0).then_some(0).filter(|_| addrs.first() == Some(&0))) {
+                refs.push(("<classloader>".to_string(), x));
+            }
+            class_refs.insert(id, refs);
         }
         let utf16_big_endian =
             statics.get(&("java.lang.StringUTF16", "HI_BYTE_SHIFT".to_string())).and_then(|v| v.int()).is_some_and(|s| s == 8);
-        Heap { data, id_size: model.id_size, o2hprof, addrs, r, layouts, names, supers, statics, utf16_big_endian }
+        Heap { data, id_size: model.id_size, o2hprof, addrs, r, layouts, names, supers, statics, class_refs, utf16_big_endian }
     }
 
     pub fn static_field(&self, class: &str, field: &str) -> Option<Value> {
@@ -139,6 +153,57 @@ impl<'a> Heap<'a> {
     /// The class's name, then its superclasses' names.
     fn superclasses(&self, class: u32) -> impl Iterator<Item = &str> + '_ {
         self.names.get(&class).copied().into_iter().chain(self.supers.get(&class).into_iter().flatten().copied())
+    }
+
+    /// The name of a class, by the id of its class object.
+    pub fn class_name_of_class(&self, id: u32) -> Option<&str> {
+        self.names.get(&id).copied()
+    }
+
+    /// Whether an object is a class object.
+    pub fn is_class(&self, id: u32) -> bool {
+        self.names.contains_key(&id)
+    }
+
+    /// The names of the references from one object to another, as MAT names them: fields, array indexes (`[3]`),
+    /// static fields, `<class>`, `<super>`, `<classloader>`.
+    pub fn references(&self, from: u32, to: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.r.class_of[from as usize] == to {
+            out.push("<class>".to_string());
+        }
+        if let Some(refs) = self.class_refs.get(&from) {
+            out.extend(refs.iter().filter(|(_, x)| *x == to).map(|(n, _)| n.clone()));
+            return out;
+        }
+        if let Some(elements) = self.elements(from) {
+            out.extend(elements.iter().enumerate().filter(|(_, e)| **e == Some(to)).take(3).map(|(k, _)| format!("[{k}]")));
+            return out;
+        }
+        let Some(rec) = self.record(from) else { return out };
+        if rec[0] != INSTANCE_DUMP {
+            return out;
+        }
+        let ids = self.id_size;
+        let data_at = 1 + ids + 4 + ids + 4;
+        let Some(data) = rec
+            .get(1 + ids + 4 + ids..data_at)
+            .and_then(|b| b.try_into().ok())
+            .map(|b: [u8; 4]| u32::from_be_bytes(b) as usize)
+            .and_then(|len| rec.get(data_at..data_at + len))
+        else {
+            return out;
+        };
+        let Some(layout) = self.layouts.get(&self.r.class_of[from as usize]) else { return out };
+        let mut at = 0;
+        for (field, ty) in layout {
+            let Ok(size) = type_size(*ty, ids) else { break };
+            if *ty == T_OBJECT && data.get(at..at + size).is_some_and(|b| self.id_of(read_id(b)) == Some(to)) {
+                out.push(field.clone());
+            }
+            at += size;
+        }
+        out
     }
 
     /// The value of an instance field, found by name; the subclass's field when several classes declare one.

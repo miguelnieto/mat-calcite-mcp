@@ -8,6 +8,7 @@ mod matindex;
 mod model;
 mod report;
 mod parse;
+mod paths;
 
 use fail::{Fail, Res};
 use analysis::Located;
@@ -229,6 +230,27 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
                     None
                 }
             };
+            let paths = heap.as_ref().and_then(|h| match matindex::SortedListsReader::open(&file("inbound.index")) {
+                Ok(inbound) => {
+                    let id_of = |a: u64| addrs.binary_search(&a).ok().map(|k| k as u32);
+                    let mut roots: HashMap<u32, i32> = HashMap::new();
+                    for root in &model.roots {
+                        if let Some(x) = id_of(root.addr) {
+                            *roots.entry(x).or_default() |= root.ty;
+                        }
+                    }
+                    let locals = model
+                        .thread_locals
+                        .iter()
+                        .filter_map(|(t, list)| Some((id_of(*t)?, list.iter().filter_map(|l| id_of(l.addr)).collect())))
+                        .collect();
+                    Some(paths::Paths::new(h, inbound, roots, locals))
+                }
+                Err(e) => {
+                    eprintln!("the report has no paths from GC roots: {e}");
+                    None
+                }
+            });
             let dump_name = path.file_name().map_or_else(|| path.to_string_lossy(), |f| f.to_string_lossy());
             report::write(
                 &file("report.md"),
@@ -244,7 +266,8 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
                     out_header: &out_header,
                     class_retained,
                     gc_roots: root_ids.len(),
-                    heap,
+                    heap: heap.as_ref(),
+                    paths: paths.as_ref(),
                 },
             )?;
             phase("heap report");

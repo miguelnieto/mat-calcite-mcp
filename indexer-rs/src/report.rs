@@ -8,6 +8,7 @@
 
 use crate::analysis::Reachable;
 use crate::heap::Heap;
+use crate::paths::{Paths, Step};
 use crate::matcol::expand_size;
 use crate::parse::{frame_text, Dump, Model};
 use rayon::prelude::*;
@@ -34,6 +35,16 @@ const LOCALS_PER_FRAME: usize = 5;
 /// `system_properties` in MAT's overview shows at most this many.
 const MAX_PROPERTIES: usize = 1000;
 const NAME_CHARS: usize = 80;
+/// A path longer than this keeps its first and last halves: a linked list leak has a path as long as the list.
+const MAX_PATH_STEPS: usize = 30;
+/// `FindLeaksQuery.group_suspects_accumulation_ratio`: the common path of a class suspect goes on while more than
+/// this share of the instances is reached through it.
+const GROUP_RATIO: f64 = 0.8;
+/// The paths of at most this many instances of a class suspect (the biggest) are searched,
+const GROUP_PATHS: usize = 1000;
+/// visiting at most this many objects in all, and this many for one instance.
+const GROUP_VISITS: usize = 50_000_000;
+const INSTANCE_VISITS: usize = 2_000_000;
 const PROPERTY_CHARS: usize = 500;
 
 pub struct Input<'a, 'd> {
@@ -52,7 +63,9 @@ pub struct Input<'a, 'd> {
     pub class_retained: &'a HashMap<u32, i64>,
     pub gc_roots: usize,
     /// Field values, when `o2hprof.index` could be read back.
-    pub heap: Option<Heap<'a>>,
+    pub heap: Option<&'a Heap<'a>>,
+    /// Paths from GC roots, when `inbound.index` could be read back too.
+    pub paths: Option<&'a Paths<'a, 'a>>,
 }
 
 /// What every section needs.
@@ -105,7 +118,7 @@ impl Ctx<'_, '_> {
 
     /// The name of a thread or a class loader, or the text of a string.
     fn name(&self, id: u32) -> Option<String> {
-        let h = self.i.heap.as_ref()?;
+        let h = self.i.heap?;
         if h.class_name(id) == "java.lang.String" {
             return h.string(id, NAME_CHARS);
         }
@@ -117,7 +130,7 @@ impl Ctx<'_, '_> {
 
     /// A thread's state and whether it is a daemon, from its fields (in `holder` from JDK 19).
     fn thread_state(&self, id: u32) -> (Option<&'static str>, Option<bool>) {
-        let Some(h) = self.i.heap.as_ref() else { return (None, None) };
+        let Some(h) = self.i.heap else { return (None, None) };
         let holder = h.field_obj(id, "holder");
         let get = |name: &str| h.field(id, name).or_else(|| holder.and_then(|x| h.field(x, name)));
         let state = get("threadStatus").and_then(|v| v.int()).map(|s| {
@@ -143,7 +156,7 @@ impl Ctx<'_, '_> {
 
     /// The system properties: `java.lang.System.props`, sorted by key.
     fn system_properties(&self) -> Option<Vec<(String, String)>> {
-        let h = self.i.heap.as_ref()?;
+        let h = self.i.heap?;
         let props = h.static_field("java.lang.System", "props")?.obj()?;
         let mut out: Vec<(String, String)> = h
             .map_entries(props, MAX_PROPERTIES)
@@ -377,7 +390,65 @@ fn utc(ms: i64) -> String {
 /// A leak suspect: one big object, or the instances of a class among the top of the dominator tree.
 enum Suspect {
     Single { id: u32, accumulation: Option<u32>, chain: Vec<u32> },
-    Group { class: u32, instances: Vec<u32>, retained: i64 },
+    Group { class: u32, instances: Vec<u32>, retained: i64, common: Option<CommonPath> },
+}
+
+/// MAT's common path of a class suspect's instances (`FindLeaksQuery.buildSuspectRecordGroupOfObjects`).
+struct CommonPath {
+    /// From the GC root down: each object, how many of the instances' paths go through it.
+    steps: Vec<(u32, usize)>,
+    /// The instances whose paths were searched, and those for which one was found.
+    searched: usize,
+    found: usize,
+    accumulation: Option<u32>,
+}
+
+/// From the paths of a group's instances (root first), MAT's walk down the tree of paths: while the node most paths
+/// go through has more than `GROUP_RATIO` of the instances, step down to its child with most paths, unless that child
+/// reaches less than `BIG_DROP` of the node's retained size (the end objects' retained sizes), which makes the node
+/// the accumulation point.
+fn common_path(c: &Ctx, paths: &[Vec<u32>], searched: usize) -> CommonPath {
+    let threshold = (GROUP_RATIO * searched as f64) as usize;
+    let retained_end = |p: &Vec<u32>| c.retained(*p.last().unwrap());
+    // the paths through the current node, and the depth of the node in them
+    let mut through: Vec<&Vec<u32>> = paths.iter().collect();
+    let mut steps = Vec::new();
+    let mut depth = 0;
+    let group = |list: &[&Vec<u32>], depth: usize| -> Vec<(u32, usize, i64)> {
+        let mut m: HashMap<u32, (usize, i64)> = HashMap::new();
+        for p in list.iter().filter(|p| p.len() > depth) {
+            let e = m.entry(p[depth]).or_default();
+            e.0 += 1;
+            e.1 += retained_end(p);
+        }
+        let mut v: Vec<(u32, usize, i64)> = m.into_iter().map(|(k, (n, r))| (k, n, r)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    };
+    let mut level = group(&through, depth);
+    let mut accumulation = None;
+    while let Some(&(node, count, node_retained)) = level.first() {
+        if count <= threshold {
+            break;
+        }
+        steps.push((node, count));
+        through.retain(|p| p.len() > depth && p[depth] == node);
+        let children = group(&through, depth + 1);
+        match children.first() {
+            None => {
+                accumulation = Some(node);
+                break;
+            }
+            Some(&(_, _, child_retained)) if (child_retained as f64) / (node_retained as f64) < BIG_DROP => {
+                accumulation = Some(node);
+                break;
+            }
+            _ => {}
+        }
+        depth += 1;
+        level = children;
+    }
+    CommonPath { steps, searched, found: paths.len(), accumulation }
 }
 
 /// `FindLeaksQuery.findAccumulationPoint`: down the biggest child while it retains at least `BIG_DROP` of its parent.
@@ -440,7 +511,21 @@ fn suspects(c: &Ctx, out: &mut String) {
         groups.into_iter().filter(|(_, (_, ret))| *ret > threshold).map(|(cl, (ids, ret))| (cl, ids, ret)).collect();
     groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     for (class, instances, retained) in groups {
-        list.push(Suspect::Group { class, instances, retained });
+        let common = c.i.paths.map(|p| {
+            let mut found = Vec::new();
+            let (mut searched, mut visits) = (0, 0);
+            for &x in instances.iter().take(GROUP_PATHS) {
+                if visits > GROUP_VISITS {
+                    break;
+                }
+                let (path, visited) = p.shortest_ids(x, INSTANCE_VISITS);
+                visits += visited;
+                searched += 1;
+                found.extend(path);
+            }
+            common_path(c, &found, searched)
+        });
+        list.push(Suspect::Group { class, instances, retained, common });
     }
     if list.is_empty() {
         let _ = writeln!(
@@ -487,10 +572,13 @@ fn suspects(c: &Ctx, out: &mut String) {
                     chain_list(c, chain, out);
                 }
                 let at = accumulation.unwrap_or(id);
+                if let Some(p) = c.i.paths {
+                    shortest_path(c, p, at, if at == id { "the suspect" } else { "the accumulation point" }, out);
+                }
                 dominated(c, at, out);
                 composition(c, &compositions[n], c.retained(id), "the suspect", out);
             }
-            Suspect::Group { class, instances, retained } => {
+            Suspect::Group { class, instances, retained, common } => {
                 let _ = writeln!(
                     out,
                     "### Suspect {}: {} instances of `{}` retain {} ({})\n",
@@ -509,10 +597,85 @@ fn suspects(c: &Ctx, out: &mut String) {
                     let _ = writeln!(out, "| {} | {} | {} |", cell(&c.obj(x)), bytes(c.retained(x)), c.pct(c.retained(x)));
                 }
                 out.push('\n');
+                if let Some(common) = common {
+                    common_path_text(c, common, out);
+                }
                 composition(c, &compositions[n], *retained, "these instances", out);
             }
         }
     }
+}
+
+fn shortest_path(c: &Ctx, p: &Paths, target: u32, what: &str, out: &mut String) {
+    blank_line(out);
+    let Some(steps) = p.shortest(target) else {
+        let _ = writeln!(out, "No path from a GC root to {what} was found, without weak and soft references.\n");
+        return;
+    };
+    if steps.len() == 1 {
+        let types = p.root_types(target).unwrap_or_default();
+        let _ = writeln!(out, "Path from a GC root: {what} is itself a GC root ({types}).\n");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "Shortest path from a GC root to {what} ({} step{}), not through weak, soft or phantom references; each line is \
+         referenced by the one above through the named field:\n",
+        steps.len() - 1,
+        if steps.len() == 2 { "" } else { "s" }
+    );
+    let line = |k: usize, s: &Step, steps: &[Step], out: &mut String| {
+        let root = p.root_types(s.id).map(|t| format!(" — GC root: {t}")).unwrap_or_default();
+        let via = if k == 0 { String::new() } else { format!("`{}` → ", steps[k - 1].via.join("`, `")) };
+        let _ = writeln!(out, "{}. {via}{} (retains {}){root}", k + 1, c.obj(s.id), bytes(c.retained(s.id)));
+    };
+    if steps.len() <= MAX_PATH_STEPS {
+        for (k, s) in steps.iter().enumerate() {
+            line(k, s, &steps, out);
+        }
+    } else {
+        let half = MAX_PATH_STEPS / 2;
+        for (k, s) in steps.iter().enumerate().take(half) {
+            line(k, s, &steps, out);
+        }
+        let _ = writeln!(out, "1. ... {} more steps ...", steps.len() - 2 * half);
+        for (k, s) in steps.iter().enumerate().skip(steps.len() - half) {
+            line(k, s, &steps, out);
+        }
+    }
+    out.push('\n');
+}
+
+fn common_path_text(c: &Ctx, common: &CommonPath, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "Common path: the shortest paths from GC roots of the {} biggest instances ({} found, not through weak, soft or \
+         phantom references), followed from the root while more than {:.0}% of them go the same way (MAT's rule):\n",
+        thousands(common.searched as u64),
+        thousands(common.found as u64),
+        GROUP_RATIO * 100.0
+    );
+    if common.steps.is_empty() {
+        let _ = writeln!(
+            out,
+            "No common path: no GC root holds more than {:.0}% of them, so there is no accumulation point.\n",
+            GROUP_RATIO * 100.0
+        );
+        return;
+    }
+    for (k, &(x, count)) in common.steps.iter().enumerate() {
+        let root = if k == 0 { c.i.paths.and_then(|p| p.root_types(x)).map(|t| format!(" — GC root: {t}")).unwrap_or_default() } else { String::new() };
+        let _ = writeln!(out, "{}. {} — on the path of {} instances{root}", k + 1, c.obj(x), thousands(count as u64));
+    }
+    match common.accumulation {
+        Some(a) => {
+            let _ = writeln!(out, "\nAccumulation point: {}, retaining {} ({}).", c.obj(a), bytes(c.retained(a)), c.pct(c.retained(a)));
+        }
+        None => {
+            let _ = writeln!(out, "\nAccumulation point: none; below the last line the paths part.");
+        }
+    }
+    out.push('\n');
 }
 
 fn chain_list(c: &Ctx, chain: &[u32], out: &mut String) {

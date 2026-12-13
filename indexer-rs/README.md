@@ -136,8 +136,9 @@ stacks), with MAT's rules, so the numbers are MAT's:
 - overview: sizes, counts, dump date, unreachable objects removed, the JVM, OS and command line, and all the system
   properties (`java.lang.System.props`)
 - leak suspects (`find_leaks` at 10%, as the Leak Suspects report runs it): single objects with their accumulation
-  point (the chain down to it, what it holds), and classes whose instances at the top of the dominator tree retain
-  more than 10%; for each, what the retained memory is made of by class
+  point (the chain down to it, what it holds) and the shortest path from a GC root to it, with the field of each
+  step; classes whose instances at the top of the dominator tree retain more than 10%, with MAT's common path to the
+  instances and its accumulation point; for each, what the retained memory is made of by class
 - top consumers (`top_consumers` at 1%): biggest objects, classes, class loaders, packages
 - class histogram by MAT's approximate retained size
 - threads by retained size, with name, state and daemon flag, the stacks of the biggest and the locals of each frame
@@ -146,15 +147,18 @@ stacks), with MAT's rules, so the numbers are MAT's:
 Field values are read from the dump (`src/heap.rs`), finding each object through `o2hprof.index` read back from the
 file, so the positions need no memory; strings are JDK 8 `char[]` or JDK 9+ `byte[]` with a coder.
 
+Paths from GC roots (`src/paths.rs`) are MAT's breadth-first search backwards over the inbound references, read back
+from `inbound.index`, skipping a referrer that holds the object only through `Reference.referent` or
+`Finalizer.unfinalized`. For a class suspect, the paths of its 1,000 biggest instances are searched (50 M objects
+visited at most in all); MAT searches all of them, so on a big group the counts are of that sample, and when several
+paths are equally short the one chosen may differ from MAT's.
+
 It takes under a second on the 40 M-object dumps (0.9 s orderly40m, 0.7 s random28m; plus 2–3.6 s for the classes'
 retained sizes, which `--model` computes anyway), and does not raise the peak memory. A server test checks its
-suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump.
+suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump; another builds a
+class suspect in the test JVM and checks every accumulation point against MAT's `find_leaks`.
 
-Planned, in this order:
-
-1. the shortest path from a GC root to each suspect, without weak and soft references, as MAT's report shows it; and
-   for a class suspect, MAT's common path to the instances and its accumulation point
-2. compare with MAT's report on large dumps and time MAT's report runs
+Next: compare with MAT's report on large dumps, and time MAT's report runs.
 
 ## MAT rules it reproduces
 

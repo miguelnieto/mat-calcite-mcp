@@ -3,6 +3,12 @@ package com.github.vlsi.mat.tests.calcite;
 import io.github.miguelnieto.matcalcitemcp.parse.ParseCommand;
 
 import org.eclipse.mat.SnapshotException;
+import org.eclipse.mat.query.IResult;
+import org.eclipse.mat.query.IResultTable;
+import org.eclipse.mat.query.ContextProvider;
+import org.eclipse.mat.query.IContextObject;
+import org.eclipse.mat.query.IContextObjectSet;
+import org.eclipse.mat.snapshot.query.SnapshotQuery;
 import org.eclipse.mat.snapshot.ISnapshot;
 import org.eclipse.mat.snapshot.SnapshotFactory;
 import org.eclipse.mat.snapshot.UnreachableObjectsHistogram;
@@ -211,6 +217,73 @@ public class ParseCommandTests {
             + " |";
         Assert.assertTrue(row + "\n" + report, report.contains(row));
       }
+    } finally {
+      SnapshotFactory.dispose(snapshot);
+    }
+  }
+
+  /** An object that a leak test keeps many of. */
+  static final class LeakItem {
+    final byte[] payload = new byte[300];
+  }
+
+  /** Holds the second list of leak items, so that each item has two holders and is at the top of the dominators. */
+  static List<LeakItem> otherHolder;
+
+  /**
+   * The accumulation points of the report's suspects are those MAT's find_leaks gives, for a class suspect too: many
+   * items, each in two lists (one a local variable, one in a static field), whose common path MAT follows.
+   */
+  @Test
+  public void rustIndexerReportHasMatsAccumulationPoints() throws Exception {
+    String rust = rustIndexer();
+    List<LeakItem> local = new ArrayList<>();
+    otherHolder = new ArrayList<>();
+    for (int i = 0; i < 200_000; i++) {
+      LeakItem item = new LeakItem();
+      local.add(item);
+      otherHolder.add(item);
+    }
+    File dump = directory.resolve("leak").toFile();
+    Files.createDirectories(dump.toPath());
+    dump = new File(dump, "leak.hprof");
+    ManagementFactory.getPlatformMBeanServer().invoke(new ObjectName("com.sun.management:type=HotSpotDiagnostic"),
+        "dumpHeap", new Object[] {dump.getAbsolutePath(), Boolean.TRUE},
+        new String[] {String.class.getName(), boolean.class.getName()});
+    java.lang.ref.Reference.reachabilityFence(local);
+    otherHolder = null;
+
+    Run run = parse("--rust", rust, "--report", dump.getAbsolutePath());
+    Assert.assertEquals(run.out + run.err, 0, run.exit);
+    String report = Files.readString(Path.of(prefix(dump) + "report.md"));
+    ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
+    try {
+      IResult result = SnapshotQuery.lookup("find_leaks", snapshot).setArgument("threshold_percent", 10)
+          .execute(new VoidProgressListener());
+      IResultTable table = (IResultTable) result;
+      List<ContextProvider> contexts = table.getResultMetaData().getContextProviders();
+      boolean sawGroup = false;
+      for (int i = 0; i < table.getRowCount(); i++) {
+        Object row = table.getRow(i);
+        IContextObject suspect = contexts.get(0).getContext(row);
+        IContextObject point = contexts.get(1).getContext(row);
+        boolean group = suspect instanceof IContextObjectSet set && set.getObjectIds().length > 1;
+        if (group) {
+          sawGroup = true;
+          // the context of a class suspect is its class: its instances are the set
+          String className = snapshot.getClassOf(((IContextObjectSet) suspect).getObjectIds()[0]).getName();
+          Assert.assertTrue(className + "\n" + report, report.contains(" instances of `" + className + "` retain "));
+          String expected = point == null || point.getObjectId() < 0 ? "Accumulation point: none"
+              : "Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
+          Assert.assertTrue(expected + "\n" + report, report.contains(expected));
+        } else if (point != null && point.getObjectId() >= 0 && point.getObjectId() != suspect.getObjectId()) {
+          String expected = "- Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
+          Assert.assertTrue(expected + "\n" + report, report.contains(expected));
+        }
+      }
+      Assert.assertTrue("MAT finds the items as a class suspect:\n" + report, sawGroup);
+      Assert.assertTrue(report, report.contains("instances of `" + LeakItem.class.getName() + "` retain "));
+      Assert.assertTrue(report, report.contains("— on the path of 1,000 instances"));
     } finally {
       SnapshotFactory.dispose(snapshot);
     }

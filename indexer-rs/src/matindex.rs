@@ -283,53 +283,136 @@ mod tests {
     }
 }
 
-/// Reads single values back from a `LongIndexStreamer` file, such as `o2hprof.index`, without loading it.
-pub struct LongIndexReader {
-    map: memmap2::Mmap,
+/// One `IntIndexStreamer` or `LongIndexStreamer` stream in a mapped file, whose trailer ends at a given position.
+struct Stream {
+    /// Absolute file positions of the pages, and of the end of the last.
     starts: Vec<u64>,
     page_size: u64,
     n: u64,
 }
 
-impl LongIndexReader {
-    pub fn open(path: &Path) -> io::Result<LongIndexReader> {
-        let file = File::open(path)?;
-        // SAFETY: the file was written by this process and is not changed while it is read.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a long index", path.display()));
-        let len = map.len();
-        if len < 16 {
-            return Err(bad());
-        }
-        let page_size = i32::from_be_bytes(map[len - 8..len - 4].try_into().unwrap()) as u64;
-        let n = i32::from_be_bytes(map[len - 4..].try_into().unwrap()) as u64;
+impl Stream {
+    /// The stream that starts at `start` and whose trailer ends at `end`.
+    fn at(map: &[u8], start: usize, end: usize) -> Option<Stream> {
+        let page_size = i32::from_be_bytes(map.get(end.checked_sub(8)?..end - 4)?.try_into().ok()?) as u64;
+        let size = i32::from_be_bytes(map.get(end - 4..end)?.try_into().ok()?);
         if page_size == 0 {
-            return Err(bad());
+            return None;
         }
-        let pages = n.div_ceil(page_size) as usize;
-        let at = len.checked_sub(8 + 8 * (pages + 1)).ok_or_else(bad)?;
-        let starts = (0..=pages).map(|k| i64::from_be_bytes(map[at + 8 * k..at + 8 * k + 8].try_into().unwrap()) as u64).collect();
-        Ok(LongIndexReader { map, starts, page_size, n })
+        // an int stream of more than 2^31 values stores minus the size of its last page
+        let pages = |n: u64| n.div_ceil(page_size) as usize;
+        let long_at = |at: usize| -> Option<u64> { Some(i64::from_be_bytes(map.get(at..at + 8)?.try_into().ok()?) as u64) };
+        let (n, count) = if size >= 0 {
+            (size as u64, pages(size as u64))
+        } else {
+            // the page positions go up from the stream's start: going back from the trailer, the first one equal to
+            // the start is the first page's
+            let last = (-(size as i64)) as u64;
+            let mut count = 0usize;
+            while long_at(end.checked_sub(8 + 8 * (count + 1))?)? != start as u64 {
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            ((count as u64 - 1) * page_size + last, count)
+        };
+        if long_at(end.checked_sub(8 + 8 * (count + 1))?)? != start as u64 {
+            return None;
+        }
+        let at = end.checked_sub(8 + 8 * (count + 1))?;
+        let starts = (0..=count).map(|k| i64::from_be_bytes(map[at + 8 * k..at + 8 * k + 8].try_into().unwrap()) as u64).collect();
+        Some(Stream { starts, page_size, n })
     }
 
-    pub fn get(&self, i: u64) -> Option<i64> {
+    /// The value as stored, shifted back: the caller casts it to i32 or i64.
+    fn get(&self, map: &[u8], i: u64) -> Option<u64> {
         if i >= self.n {
             return None;
         }
         let page = self.starts[(i / self.page_size) as usize] as usize;
-        let (bits, trailing) = (self.map[page] as u64, self.map[page + 1] as u32);
+        let (bits, trailing) = (*map.get(page)? as u64, *map.get(page + 1)? as u32);
         if bits == 0 {
             return Some(0);
         }
         let first = (i % self.page_size) * bits;
-        let mut v: u128 = 0;
         let (from, to) = (first / 8, (first + bits - 1) / 8);
+        let mut v: u128 = 0;
         for b in from..=to {
-            v = (v << 8) | self.map[page + 2 + b as usize] as u128;
+            v = (v << 8) | *map.get(page + 2 + b as usize)? as u128;
         }
         let shift = (to + 1) * 8 - (first + bits);
         let v = ((v >> shift) & ((1u128 << bits) - 1)) as u64;
-        Some(if trailing >= 64 { 0 } else { (v << trailing) as i64 })
+        Some(if trailing >= 64 { 0 } else { v << trailing })
+    }
+}
+
+fn map_file(path: &Path) -> io::Result<memmap2::Mmap> {
+    let file = File::open(path)?;
+    // SAFETY: the file was written by this process and is not changed while it is read.
+    unsafe { memmap2::Mmap::map(&file) }
+}
+
+fn not_an_index(path: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{} is not an index file this program wrote", path.display()))
+}
+
+/// Reads single values back from a `LongIndexStreamer` file, such as `o2hprof.index`, without loading it.
+pub struct LongIndexReader {
+    map: memmap2::Mmap,
+    s: Stream,
+}
+
+impl LongIndexReader {
+    pub fn open(path: &Path) -> io::Result<LongIndexReader> {
+        let map = map_file(path)?;
+        let s = Stream::at(&map, 0, map.len()).filter(|s| s.page_size == PAGE_SIZE_LONG).ok_or_else(|| not_an_index(path))?;
+        Ok(LongIndexReader { map, s })
+    }
+
+    pub fn get(&self, i: u64) -> Option<i64> {
+        self.s.get(&self.map, i).map(|v| v as i64)
+    }
+}
+
+/// Reads lists back from an `IntArray1NSortedWriter` file, such as `inbound.index`, without loading it.
+pub struct SortedListsReader {
+    map: memmap2::Mmap,
+    body: Stream,
+    header: Stream,
+}
+
+impl SortedListsReader {
+    pub fn open(path: &Path) -> io::Result<SortedListsReader> {
+        let map = map_file(path)?;
+        let len = map.len();
+        let divider = len
+            .checked_sub(8)
+            .and_then(|at| map.get(at..len))
+            .map(|b| i64::from_be_bytes(b.try_into().unwrap()) as usize)
+            .ok_or_else(|| not_an_index(path))?;
+        let header = Stream::at(&map, divider, len - 8).ok_or_else(|| not_an_index(path))?;
+        let body = Stream::at(&map, 0, divider).filter(|s| s.page_size == PAGE_SIZE_INT).ok_or_else(|| not_an_index(path))?;
+        Ok(SortedListsReader { map, body, header })
+    }
+
+    /// List `i`, in the order it was written.
+    pub fn list(&self, i: u64) -> Vec<u32> {
+        let at = match self.header.get(&self.map, i) {
+            Some(0) | None => return Vec::new(),
+            Some(p) => p - 1,
+        };
+        // it ends where the next list that is not empty starts
+        let mut end = self.body.n;
+        let mut j = i + 1;
+        while let Some(p) = self.header.get(&self.map, j) {
+            if p != 0 {
+                end = p - 1;
+                break;
+            }
+            j += 1;
+        }
+        (at..end).filter_map(|k| self.body.get(&self.map, k).map(|v| v as u32)).collect()
     }
 }
 
@@ -350,6 +433,30 @@ mod reader_tests {
             assert_eq!(r.get(i), Some(value(i)), "value {i}");
         }
         assert_eq!(r.get(n), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sorted_lists_read_back_what_was_written() {
+        let dir = std::env::temp_dir().join(format!("matindex-lists-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("inbound.index");
+        // list i has i % 5 values, so some are empty
+        let n = 2_500_001usize;
+        let mut offsets = vec![0u64];
+        let mut values = Vec::new();
+        for i in 0..n {
+            for k in 0..i % 5 {
+                values.push(((i * 31 + k * 7) % 3_000_017) as i32);
+            }
+            offsets.push(values.len() as u64);
+        }
+        write_sorted_1n(&path, &offsets, |e| values[e as usize]).unwrap();
+        let r = SortedListsReader::open(&path).unwrap();
+        for i in (0..n).step_by(1013).chain([0, 1, 4, 5, n - 1]) {
+            let expected: Vec<u32> = values[offsets[i] as usize..offsets[i + 1] as usize].iter().map(|&v| v as u32).collect();
+            assert_eq!(r.list(i as u64), expected, "list {i}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
