@@ -267,9 +267,20 @@ calls: find the biggest maps with `sql_query`, then ask `path_to_gc_roots` why o
 - [`docs/querying.md`](docs/querying.md): the SQL dialect, the table functions, the Calcite features that work
   (`QUALIFY`, `ASOF JOIN`, window frames, bitwise operators) and those that don't, and investigation recipes. Every
   query in it was run against a real dump.
-- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): the same as a short Claude Code skill. Copy the
-  folder to `~/.claude/skills/` (or a project's `.claude/skills/`) and the assistant loads it when you ask about a
-  heap dump.
+- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): a short Claude Code skill, which says which tool
+  answers which question and gives the commands to index a large dump and to run SQL from a shell; for the details
+  it has the assistant run `--guide`.
+
+The jar carries both of its own version, with that version in their commands. `--install-skill` installs the skill
+where Claude Code loads it when you ask about a heap dump, `--skill` prints it, and `--guide` prints the long guide:
+
+    java -jar mat-calcite-mcp-<version>.jar --install-skill                 # to ~/.claude/skills
+    java -jar mat-calcite-mcp-<version>.jar --install-skill .claude/skills  # for one project
+    java -jar mat-calcite-mcp-<version>.jar --guide
+    docker run --rm ghcr.io/miguelnieto/mat-calcite-mcp:<version> --skill > ~/.claude/skills/mat-heap-analysis/SKILL.md
+
+Installing again replaces it, so do so after an upgrade. With Docker, create the folder first
+(`mkdir -p ~/.claude/skills/mat-heap-analysis`).
 
 ### Files it writes
 

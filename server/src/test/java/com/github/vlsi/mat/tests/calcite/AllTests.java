@@ -16,7 +16,8 @@ import org.junit.runners.Suite;
     HeapInspectionsTests.class,
     DateFunctionsTests.class,
     QueryCancellationTests.class,
-    ParseCommandTests.class
+    ParseCommandTests.class,
+    SkillCommandTests.class
 })
 public class AllTests {
 }
