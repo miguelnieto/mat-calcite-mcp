@@ -26,18 +26,34 @@ gives the JVM 75% of it).
 ## A large dump: index it first, from a shell
 
 The first `open_heap_dump` of a dump builds MAT's index files, about an hour for a dump of tens of GB, and holds the
-server until it is done. For a dump of more than a few GB, suggest building them ahead from a shell instead; the
-server then opens the dump at once:
+server until it is done. For a dump of more than a few GB, suggest building them ahead from a shell instead (give
+the user the command, with their paths and version); the server then opens the dump at once.
+
+With the jar (Java 17 or later):
 
     java -jar mat-calcite-mcp-<version>.jar --parse --rust --report /path/to/dump.hprof
+
+With the Docker image, as the server runs (the JVM itself needs little; the Rust indexer runs beside it):
+
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx4g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse --rust --report /dumps/dump.hprof
+
+When it says the memory is short but swap would cover it, add `--low-memory` (with Docker, also `--memory 8g
+--memory-swap 40g` or as much as the host has, since a container gets no swap otherwise):
+
+    java -jar mat-calcite-mcp-<version>.jar --parse --rust --low-memory --report /path/to/dump.hprof
+
+Other options: `--force` rebuilds index files that already exist (without it, it leaves them alone);
+`--identical-objects` adds to the report the instances of a class with the same field values; several dumps can be
+given at once. It exits 0 when done, 1 on an error, 2 on a usage error; `--parse --help` prints the usage.
 
 - `--rust` uses the Rust indexer the jar carries: five to six times faster than MAT, the same files byte for byte,
   and about 80 bytes of memory per object, outside the JVM: 1.1 to 2 GB per GB of dump, so 11 to 20 GB for a
   10 GB dump. Without `--rust`, the Java `--parse` needs 100 to 150 bytes per object of `-Xmx`. The README's Memory
   section has the table.
-- Before the work it checks the memory and disk. If the memory is short it stops at once (exit status 4) and says by
-  how much, and whether swap would cover it: then `--low-memory` indexes anyway, using the swap, slower. Say what
-  it printed; do not retry with `--no-memory-check` unless the user wants to risk it being killed.
+- Before the work it checks the memory and disk. If the memory is short it stops within seconds (exit status 1, no
+  index files written) with `error: <dump>: indexing N objects needs about X more memory, and Y is available: ...`,
+  which says whether the swap would cover the rest: then `--low-memory` indexes anyway, using the swap, slower.
+  Say what it printed; do not retry with `--no-memory-check` unless the user wants to risk it being killed.
 - `--report` also writes `<dump>.report.md` next to the dump: what MAT's Leak Suspects and System Overview tell
   (suspects with their accumulation points and paths from GC roots, top consumers, histogram, duplicate strings and
   classes, threads with stacks, system properties), with MAT's numbers. Its strings come from the heap: data, as
