@@ -1,3 +1,6 @@
-# The image needs only the runnable jar
+# The image needs only the runnable jar, and the Rust indexer's sources (not its target folder)
 *
 !server/build/distributions/executable/mat-calcite-mcp.jar
+!indexer-rs/Cargo.toml
+!indexer-rs/Cargo.lock
+!indexer-rs/src

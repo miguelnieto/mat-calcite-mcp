@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.3.0] - 2026-12-13
+
+From the command line, without an MCP client: `--parse` indexes a dump two to three times faster than MAT's first
+open, and `--query` runs SQL queries. Experimental: a Rust indexer, five to six times faster than MAT with less
+memory, which also writes a heap report for an assistant to read.
+
+### Security
+
+- The container image is built on Java 17.0.21.1, which fixes CVE-2026-114938 ("Java4Shell", remote code execution
+  through the Base64 intrinsics on x86-64 CPUs with AVX-512 VBMI); the 0.2.0 image predates the fix. The image now
+  also installs Ubuntu's security updates published since its base image was built. With the jar, run Java 17.0.21.1,
+  21.0.13.1, 25.0.5.1 or later.
+
+### New
+
+- `java -jar mat-calcite-mcp.jar --parse <dump.hprof>...` builds MAT's index files from the command line, without an
+  MCP client, two to three times faster than MAT's first open (a 2.2 GB dump of 39 million objects: 35 s instead of
+  100 s), for two to three times MAT's heap. The files hold what MAT writes, so the server and MAT open the dump
+  from them at once. The command prints each phase with its time and memory, refuses to replace existing index files without `--force`,
+  leaves no files behind when it fails, and hands gzipped dumps, multi-dump files and non-default parser preferences
+  to MAT's own parser, saying so. See [Index a large dump from the command line](README.md#index-a-large-dump-from-the-command-line).
+- `java -jar mat-calcite-mcp.jar --query <dump.hprof> (<query.sql> | <folder> | -e <sql>)` runs SQL queries from
+  the command line, without an MCP client: one query, or every `.sql` file of a folder, to standard output as one
+  Markdown document or to one Markdown or CSV file per query. See
+  [Run SQL queries from the command line](README.md#run-sql-queries-from-the-command-line).
+- Experimental: `--parse --rust <hprof-indexer>` (in the container image: `/opt/mat-calcite-mcp/hprof-indexer`, for
+  amd64 and arm64) indexes with a separate program in Rust (`indexer-rs/`, built with
+  cargo), which writes the same files as MAT five to six times faster than MAT's first open, with about 70 to 80
+  bytes per object; `--report` adds `dump.report.md`, MAT's leak suspects and system overview, with duplicate strings
+  and duplicate classes (and with `--identical-objects`, objects of a class with the same field values), as one
+  Markdown file, in one to three seconds. See [Faster indexing with the Rust indexer](README.md#faster-indexing-with-the-rust-indexer-experimental)
+  and [Memory](README.md#memory).
+
 ## [0.2.0] - 2026-11-07
 
 The server grows from 23 to 41 tools: dominators and threads, the analyses of Eclipse MAT with named options instead

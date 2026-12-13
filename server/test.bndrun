@@ -11,11 +11,15 @@
     bnd.identity;id='org.apache.felix.scr',\
     bnd.identity;id='org.junit'
 
-# The tests open dumps/mvn1m_jdk18.hprof next to this file; MAT's preferences go to build/
+# The tests open dumps/mvn1m_jdk18.hprof next to this file; MAT's preferences go to build/. The --rust tests run the
+# Rust indexer at rust.indexer (see server/build.gradle.kts), and are skipped when it is not built; others use the
+# dumps of MAT's own tests at mat.test.dumps, and are skipped without them
 -runproperties: \
     osgi.framework.useSystemProperties=true,\
     osgi.instance.area=${.}/build/test-workspace,\
-    test.dumps=${.}/dumps
+    test.dumps=${.}/dumps,\
+    rust.indexer=${rust.indexer},\
+    mat.test.dumps=${mat.test.dumps}
 -runbundles: \
 	org.junit;version='[4.13.2,4.13.3)',\
 	org.osgi.service.component;version='[1.5.1,1.5.2)',\
@@ -41,4 +45,4 @@
 	org.eclipse.mat.parser;version='[1.17.0,1.17.1)',\
 	org.eclipse.mat.report;version='[1.17.0,1.17.1)',\
 	org.hamcrest;version='[3.0.0,3.0.1)',\
-	io.github.miguelnieto.matcalcitemcp.tests;version='[0.2.0,0.2.1)'
+	io.github.miguelnieto.matcalcitemcp.tests;version='[0.3.0,0.3.1)'

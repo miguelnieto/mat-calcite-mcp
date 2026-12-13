@@ -56,6 +56,125 @@ a list. A JSON file has no shell, so write your user and group ids in place of `
   the folder is not writable for it, opening a dump fails with `AccessDeniedException ... .lock.index`.
 - **No network:** the server needs none, so `--network none` costs nothing; see [Run it locked down](#run-it-locked-down).
 
+### Index a large dump from the command line
+
+The first open of a dump builds MAT's index files, which takes about an hour for a dump of tens of GB. `--parse`
+builds the same files from a shell, without an MCP client, two to three times faster:
+
+    java -Xmx150g -jar mat-calcite-mcp-<version>.jar --parse /path/to/dump.hprof
+
+The files go next to the dump, as when the server opens it, and every later open (by the server, or by MAT itself)
+reads them at once instead of parsing. The command prints each phase with its time and memory, then a summary, and
+exits with 0 on success, 1 if a dump failed and 2 for a usage error. It takes several dumps, and `--force` to replace
+index files that already exist; without it, it refuses to touch them.
+
+- **Heap:** give the JVM 100 to 150 bytes per object in the dump (`-Xmx`), more when objects have many
+  references: a dump of a billion objects needs 100 to 150 GB. That is two to three times what MAT's own first open
+  needs, which trades time for memory. The command says so when the heap is too small. The dump itself is mapped
+  into memory, not read into the heap.
+- **Same files as MAT:** the index files hold what MAT writes on its first open, byte for byte but for the order of
+  the entries in its cache of class retained sizes, and the command opens them with MAT before it finishes. It builds them in a hidden work directory next to the dump and moves them
+  into place only when they are complete, so a failure leaves no index files behind.
+- **When it hands over to MAT:** a gzipped dump, MAT preferences that change parsing (strictness other than stop,
+  `hprofAddClassRefs`, `methodsAsClasses`), an installed parsing enhancer, or a dump with records it does not know go
+  to MAT's own parser, which writes the same files at MAT's speed. The command prints `Using MAT's own parser,
+  because ...` when it does. A truncated dump, or one with more objects than MAT can index, is an error.
+- **A file of several dumps** (the old hprof agent writes them): MAT indexes one of them, so say which with
+  `-DMAT_HPROF_DUMP_NR=#1` (or `#2`, ...) before `-jar`, and MAT's parser indexes it. Without it the command stops and
+  says so.
+
+With Docker, run the image with the same argument:
+
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx150g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse /dumps/dump.hprof
+
+### Faster indexing with the Rust indexer (experimental)
+
+`indexer-rs/` holds a second indexer, written in Rust: a separate program that reads the dump and writes the same
+index files as MAT, byte for byte, while the Java side writes only MAT's small master index and checks that MAT
+opens the result. `--parse --rust <path>` uses it, and `--report` adds a heap report:
+
+    cargo build --release --manifest-path indexer-rs/Cargo.toml      # once; needs a Rust toolchain
+    java -jar mat-calcite-mcp-<version>.jar --parse --rust indexer-rs/target/release/hprof-indexer --report /path/to/dump.hprof
+
+What it gains, on dumps made for the purpose, on an 8-core machine with 15 GB of memory (wall times, end to end):
+
+| Dump | MAT's first open | `--parse` | `--parse --rust` | MAT's Leak Suspects and System Overview | `--report` |
+|---|---|---|---|---|---|
+| 1.8 GB, 40 M objects, orderly links | 98 s | 36 s | 18 s | 36 s | 0.9 s |
+| 1.7 GB, 26 M objects, random links | 104 s | 39 s | 18 s | 34 s | 0.7 s |
+| 4.4 GB, 101 M objects, orderly links | | too large for this machine | 53 s | | |
+| 4.0 GB, 63 M objects, random links | | too large for this machine | 52 s | | |
+
+- **Time:** five to six times faster than MAT's first open, twice as fast as the Java `--parse`. It does all of the
+  parse itself (the Java `--parse` still uses MAT's first pass), on all cores, with flat arrays laid out for the
+  depth-first search and dominator tree, which are the slow part on a large heap.
+- **Memory:** about 70 to 80 bytes per object, against 100 to 150 of heap for the Java `--parse` (and more of the
+  process's memory): 3.1 GB rather than 8.4 GB on the 40 M object dump, 7.0 GB on the 101 M one. It holds flat arrays
+  rather than Java objects, and frees each one as soon as it is done with. See [Memory](#memory).
+- **The heap report** (`--report`): `dump.report.md` next to `dump.hprof`, what MAT's Leak Suspects and System Overview reports tell, as
+  one Markdown file written for an assistant to read: leak suspects with their accumulation points and paths from GC
+  roots, top consumers, the class histogram, duplicate strings, duplicate classes, threads with their stacks,
+  system properties; with `--identical-objects`, also the instances of a class with the same field values. Computed with MAT's rules from what the indexer has in memory at the end, so its numbers are
+  MAT's, in one to three seconds rather than half a minute for MAT's reports. Duplicate strings group every string, in
+  parallel, where MAT's `group_by_value` takes 8.7 s for 1.7 M strings on one thread.
+- **Same files as MAT:** the tests compare every index file with MAT's, byte for byte, on the sample dump, a dump of
+  the test JVM and the ten HPROF dumps of MAT's own tests (JDK 5 to 9, 32 and 64 bit), then every object of the two
+  snapshots.
+- **When it does not apply:** a gzipped dump, a file of several dumps (with `-DMAT_HPROF_DUMP_NR`), and HPROF records
+  it does not know go to the Java parser or to MAT's, which the command says; it writes no report then.
+- **Where to get it:** the Docker image has it, at `/opt/mat-calcite-mcp/hprof-indexer` (below); with the jar, build
+  it with cargo as above. It is built
+  and tested on Linux x86-64, and compiles for Linux arm64, macOS and Windows, untested there.
+
+With Docker:
+
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx4g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/dump.hprof
+
+`--memory`, if you give it, must leave room for the Rust indexer as well as the JVM: see [Memory](#memory).
+
+Measurements, design and the MAT rules it reproduces: [indexer-rs/README.md](indexer-rs/README.md).
+
+### Memory
+
+Indexing a dump and querying it are separate steps, in separate processes: what one takes is free again before the
+next starts. Size the machine for the larger of the two.
+
+| Step | Who needs the memory | How much |
+|---|---|---|
+| `--parse` | the JVM's heap (`-Xmx`) | 100 to 150 bytes per object |
+| `--parse --rust` | the Rust program, outside the JVM | about 70 to 80 bytes per object |
+| | then the JVM, once the Rust program has ended | little: 0.2 GB on 40 M objects; `-Xmx4g` leaves room |
+| the server's first open, without index files | the JVM's heap: MAT's own parse | about the dump's size |
+| opening an indexed dump: the server, `--query`, MAT | the JVM's heap | much less than indexing it: MAT reads the index files as it needs them |
+
+- **Objects in a dump:** about one per 40 to 65 bytes of dump in the dumps measured here, so a 60 GB dump holds
+  roughly 0.9 to 1.5 billion objects: about 65 to 120 GB for the Rust indexer, 90 to 225 GB of heap for the Java
+  `--parse`. Objects with many references need more. Still to be measured on such a dump.
+- **The dump itself** is mapped, not read into memory: the operating system keeps the parts read in its page cache,
+  and drops them under pressure. Free memory beyond what the indexer needs makes it faster, because the dump is read
+  more than once; a machine with room for the dump as well indexes it at full speed.
+- **The Rust indexer's memory is all returned when it ends**, before the Java side writes the master index, and before
+  any query: `--query` and the server open the index files and never run it. A large `-Xmx` does no harm with `--rust`:
+  the JVM takes memory only as it needs it.
+- **Too little memory:** the Java `--parse` says the heap is too small. The Rust indexer is stopped by the system
+  (exit status 137 on Linux, killed for memory), and the command reports it; nothing is left behind.
+- **Docker:** `--memory` covers everything in the container, the JVM and the Rust program together. `--pids-limit`
+  counts threads as well, and the Rust indexer starts one per core.
+
+### Run SQL queries from the command line
+
+`--query` runs SQL queries (the dialect of `sql_query`) against a dump without the MCP server: one query, given with
+`-e` or in a `.sql` file, or every `.sql` file of a folder, in name order. The results go to standard output as one
+Markdown document, a section per query, or with `--out` to one file per query, Markdown or CSV:
+
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof -e "select count(*) from java.lang.String"
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/ --out results/ --format csv
+
+A failing query is reported and the others still run (the exit code is then 1). Markdown shows the first 1000 rows of
+each query (`--max-rows` changes it); CSV has them all. A dump without index files is indexed by MAT first, which is
+slow on a large dump, so index it once with `--parse`. `--query --help` lists the options.
+
 ### Run it locked down
 
 A heap dump can hold passwords, tokens and personal data, and the server needs nothing from the outside world: it
@@ -113,7 +232,8 @@ calls: find the biggest maps with `sql_query`, then ask `path_to_gc_roots` why o
 ### Files it writes
 
 - **MAT's index files:** opening a dump writes them next to it, so a dump's directory must be writable. The first
-  open of a large dump builds them, which takes a while; later opens reuse them.
+  open of a large dump builds them, which takes a while; later opens reuse them. `--parse` builds them ahead of time
+  (see [above](#index-a-large-dump-from-the-command-line)).
 - **Preferences and logs:** in `~/.mat-calcite-mcp/workspace`, or the directory given with
   `-Dosgi.instance.area=<dir>`.
 - **CSV exports:** `export_query` writes only `.csv` files, and only inside the export directory. That is the dump's
