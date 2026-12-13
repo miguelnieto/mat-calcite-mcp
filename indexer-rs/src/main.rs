@@ -2,12 +2,16 @@ mod analysis;
 mod fail;
 mod hprof;
 mod matcol;
+mod huge;
 mod matindex;
 mod model;
 mod parse;
 
 use fail::{Fail, Res};
 use analysis::Located;
+
+#[global_allocator]
+static ALLOCATOR: huge::HugePages = huge::HugePages;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::fs::File;
@@ -180,11 +184,14 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
             let inb = Arc::clone(&inb);
             s.spawn(move || matindex::write_sorted_1n(&file("inbound.index"), &inb.offsets, |e| inb.refs[e as usize] as i32))
         };
-        let idom = analysis::dominators(r, dfs, &inb);
-        phase("dominator tree");
+        let preds = analysis::predecessors(r, &dfs, &inb);
         let class_keys = with_model.then(|| model::class_keys(model, r, &inb));
+        phase("predecessors in depth-first order");
         late.join().unwrap()?;
         drop(inb);
+        phase("wait for the inbound index");
+        let idom = analysis::dominators(r, dfs, preds);
+        phase("dominator tree");
 
         let analysis::DomTree { dom_in, retained, out_body, out_header } = analysis::dom_tree(r, &idom, &mut phase);
         matindex::write_int_index(&file("domIn.index"), n, |i| dom_in[i as usize])?;

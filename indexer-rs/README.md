@@ -24,8 +24,11 @@ On its own:
     ./target/release/hprof-indexer /path/to/dump.hprof [--out PREFIX] [--model] [--threads N]
 
 The files go next to the dump, with MAT's names, unless `--out` gives another prefix. It prints each phase with its
-time and peak RSS. Exit status: 0 done, 1 error, 2 usage. Status 3 means a dump this program does not handle but MAT's
+time and memory. Exit status: 0 done, 1 error, 2 usage. Status 3 means a dump this program does not handle but MAT's
 own parser may handle.
+
+On Linux it asks for huge pages for its large arrays (see `src/huge.rs`), which makes its random reads faster;
+`HPROF_INDEXER_HUGE_PAGES=0` turns that off.
 
 `bench/compare.sh` indexes a dump with the Java `--parse` and with `--parse --rust`, then compares the files:
 
@@ -51,8 +54,8 @@ except MAT's first open (one run). The desktop was in use, with a load average o
 
 | Dump | Objects (reachable) | MAT's first open | Java `--parse` | `--parse --rust` |
 |---|---|---|---|---|
-| 1.8 GB, orderly | 40.2 M (40.1 M) | 97.7 s | 38.1 s | 19.1 s |
-| 1.7 GB, randomly linked | 25.8 M (20.5 M) | 103.8 s | 38.9 s | 24.3 s |
+| 1.8 GB, orderly | 40.2 M (40.1 M) | 97.7 s | 36.4 s | 17.9 s |
+| 1.7 GB, randomly linked | 25.8 M (20.5 M) | 103.8 s | 38.9 s | 17.9 s |
 
 Memory: the Rust indexer's own at most 3.1 GB and 1.8 GB, besides the pages of the dump it reads (which the kernel
 can drop and read again), then the JVM 0.2 GB; the Java `--parse` 8.4 GB and 7.8 GB of peak RSS. The indexer reports
@@ -65,14 +68,15 @@ The largest this machine can make; too large for the Java `--parse` here (about 
 
 | Dump | Objects (reachable) | `--parse --rust` | The indexer's own memory, at most |
 |---|---|---|---|
-| 4.4 GB, orderly | 100.6 M (100.1 M) | 53.4 s | 7.0 GB |
-| 4.0 GB, randomly linked | 63.0 M (51.2 M) | 61.0 s | 4.5 GB |
+| 4.4 GB, orderly | 100.6 M (100.1 M) | 53.1 s (52.0 s without huge pages) | 7.0 GB |
+| 4.0 GB, randomly linked | 63.0 M (51.2 M) | 52.4 s | 4.5 GB |
 
 Memory grows with the objects, about 70 bytes each at most (the peak comes while the inbound references are built,
-as both directions of every reference are held). Time grows a bit faster than the objects in the randomly linked heap
-(2.4 times the objects, 2.7 times the time: the depth-first search and the dominator tree wait on memory more as the
-heap grows) and more in the orderly one (2.5 times, 3.5 times), where the dump (4.4 GB) and the indexer no longer fit
-in this machine's memory together: the dump is read from disk again, and the files written wait for the disk.
+as both directions of every reference are held). Time grows faster than the objects: 2.4 times the objects of the
+randomly linked 1.7 GB dump took 2.9 times its time, 2.5 times the objects of the orderly one 3 times. The dump (4.4
+GB) and the indexer no longer fit in this machine's memory together: the dump is read from disk again, and the files
+written wait for the disk. Then huge pages no longer help: the kernel has to make room for each one. One run of the
+orderly dump at a moment the desktop needed memory too took 77 s.
 
 So for a 60 GB dump of about a billion objects, expect some 70 GB of the indexer's own memory, and the time of these
 runs scaled up, more if the dump does not stay in the page cache; to be measured.
@@ -84,27 +88,40 @@ test JVM, and (bulk files only) two of 3 million objects from JDK 27, one of the
 
 ### Where the time goes
 
-From the reports of one end-to-end run each. Each program writes some files while it computes others, so a row is
-the time between two reports:
+From the reports of one end-to-end run each, of the runs above. Each program writes some files while it computes
+others, so a row is the time between two reports:
 
 | Phase | Rust, orderly | Rust, random | Java, orderly | Java, random |
 |---|---|---|---|---|
-| First pass: classes, roots, addresses (MAT's own in Java) | 1.0 s | 0.6 s | 6.8 s | 5.8 s |
-| Second pass: objects and references | 2.1 s | 2.5 s | 2.2 s | 4.1 s |
-| Reachable objects (a depth-first search, sequential) | 0.8 s | 4.2 s | 0.6 s | 5.5 s |
-| Unreachable removed, renumbering, inbound references, first files | 2.9 s | 3.2 s | 5.3 s | 4.3 s |
-| Dominator tree (sequential) | 3.1 s | 7.3 s | 2.3 s | 8.7 s |
-| Retained sizes, dominator tree sorted, dominator files | 2.1 s (files below) | 1.3 s (files below) | 6.9 s | 3.6 s |
-| Retained size of each class's instances (Rust: with writing `domIn`, `domOut`) | 3.5 s | 1.2 s | 6.6 s | 2.9 s |
-| Writing the last files | 1.1 s | 1.0 s | | |
+| First pass: classes, roots, addresses (MAT's own in Java) | 0.8 s | 0.5 s | 6.8 s | 5.8 s |
+| Second pass: objects and references | 2.2 s | 2.8 s | 2.2 s | 4.1 s |
+| Reachable objects (a depth-first search, sequential) | 1.2 s | 3.0 s | 0.6 s | 5.5 s |
+| Unreachable removed, renumbering, inbound references, first files | 2.7 s | 3.2 s | 5.3 s | 4.3 s |
+| Dominator tree (Rust: predecessors in preorder, in parallel, then sequential) | 3.6 s | 3.2 s | 2.3 s | 8.7 s |
+| Retained sizes, dominator tree sorted, dominator files | 1.1 s (files below) | 1.0 s (files below) | 6.9 s | 3.6 s |
+| Retained size of each class's instances (Rust: with writing `domIn`, `domOut`, `o2ret`) | 3.8 s | 1.9 s | 6.6 s | 2.9 s |
 | Master index (Java, from the model file in Rust's case) | 0.3 s | 0.2 s | 0.2 s | 0.3 s |
-| Starting the JVM, reading the model, checking the files open | 1.3 s | 1.4 s | 1.6 s | 1.9 s |
+| Starting the JVM, reading the model, checking the files open | 2.2 s | 1.9 s | 1.6 s | 1.9 s |
 
 Most of the gain comes from doing MAT's first pass, from writing the files in parallel, and from computing the classes'
-retained sizes in one pass over the dominator tree in preorder, where MAT walks up from each object. The two
-sequential graph algorithms, the depth-first search and the dominator tree, take about the same time in both
-languages, because waiting on memory limits them, not the instructions. In a randomly linked heap they take most of
-the time: about 12 of the 24 s.
+retained sizes in one pass over the dominator tree in preorder, where MAT walks up from each object.
+
+The two graph algorithms, the depth-first search and the dominator tree (Semi-NCA), cannot be parallel: each step
+needs the one before. What limits them is waiting on memory, one random read after another, not the instructions, and
+what speeds them up is having more reads in flight and shorter waits. On the randomly linked dump they went from 4.2 s
+and 6.7 s to 3.0 s and 3.2 s:
+
+- Huge pages: random reads over gigabytes of 4 KB pages also miss the TLB; with 2 MB pages far fewer do. About a
+  quarter off both.
+- The dominators' loop reads its predecessors in order, as preorder numbers, which a parallel pass prepares from the
+  inbound references, and the four values it keeps of each node are in one 16-byte record, one cache miss rather
+  than four, which it starts loading a few predecessors ahead.
+- The depth-first search starts loading what the checks of the next few references of an object read. It is still
+  about two waits on memory for each object it finds (its record, then its references), which a depth-first search
+  cannot avoid: what it reads next depends on what it just read.
+
+The order of the depth-first search does not matter: the dominator tree is the same for any, and so are the files
+(checked with a search that visits references in the opposite order).
 
 What a 60 GB dump shows is still open: see [Larger dumps](#larger-dumps).
 

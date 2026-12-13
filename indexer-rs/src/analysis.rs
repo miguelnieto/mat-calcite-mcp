@@ -92,6 +92,24 @@ fn histogram_order(chunk_keys: &[Vec<u32>], chunk_lengths: &[usize], n0: usize) 
 }
 
 /// Depth-first search from the roots, in id order.
+/// Asks the processor to start loading the cache line of `p`: the sequential graph walks wait on memory, one random
+/// read after another, and reads known ahead can be in flight together.
+#[inline(always)]
+fn prefetch<T>(p: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch only hints; it does not fault
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(p as *const T as *const i8, std::arch::x86_64::_MM_HINT_T0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// A depth-first search from the GC roots: each object's preorder number, the object of each number, and the number of
+/// each one's tree parent. It cannot be parallel and waits on memory: while it checks one reference, it starts
+/// loading what the checks of the next few read, which do not depend on this one. (Pushing all of an object's
+/// references at once, to load what all their checks read together, was faster on randomly linked heaps and slower
+/// on orderly ones, and its stack can grow to all the references.)
 fn depth_first(n0: usize, roots: &[u32], offsets: &[u64], targets: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let mut pre = vec![NONE; n0];
     let mut vertex = vec![NONE];
@@ -112,12 +130,25 @@ fn depth_first(n0: usize, roots: &[u32], offsets: &[u64], targets: &[u32]) -> (V
                 continue;
             }
             top.1 = e + 1;
+            // the checks of the references ahead do not wait on this one: start loading what they read
+            const AHEAD: u64 = 4;
+            if e + AHEAD < offsets[v as usize + 1] {
+                let ahead = targets[(e + AHEAD) as usize] as usize;
+                prefetch(&pre[ahead]);
+                prefetch(&offsets[ahead]);
+            }
             let t = targets[e as usize];
             if pre[t as usize] == NONE {
                 pre[t as usize] = vertex.len() as u32;
                 vertex.push(t);
                 parent.push(pre[v as usize]);
-                stack.push((t, offsets[t as usize]));
+                let start = offsets[t as usize];
+                stack.push((t, start));
+                for a in start..offsets[t as usize + 1].min(start + AHEAD) {
+                    let ahead = targets[a as usize] as usize;
+                    prefetch(&pre[ahead]);
+                    prefetch(&offsets[ahead]);
+                }
             }
         }
     }
@@ -309,55 +340,128 @@ pub fn inbound(n: usize, g: &Graph) -> Inbound {
     Inbound { offsets, refs, pseudo }
 }
 
+/// The predecessors of each node of the depth-first tree, by preorder number, for the dominators: their numbers,
+/// at `pred[off[w]..off[w + 1]]` for number w. A GC root has none (only the virtual root, as in the Java
+/// `Dominators`), and is marked in `root`.
+pub struct Preds {
+    off: Vec<u64>,
+    pred: Vec<u32>,
+    root: Vec<u64>,
+}
+
+/// The inbound references rewritten for the dominators, in parallel: so that their loop, which cannot be parallel,
+/// reads its predecessors in order rather than at random.
+pub fn predecessors(r: &Reachable, dfs: &Dfs, inb: &Inbound) -> Preds {
+    let n = r.n;
+    let is_root = |w: usize| bit(&dfs.is_root, r.vertex[w] as usize);
+    let counts: Vec<u64> = (0..n + 1)
+        .into_par_iter()
+        .with_min_len(1 << 14)
+        .map(|w| {
+            let id = r.vertex[w] as usize;
+            if w == 0 || is_root(w) {
+                0
+            } else {
+                inb.offsets[id + 1] - inb.offsets[id]
+            }
+        })
+        .collect();
+    let mut off = vec![0u64; n + 2];
+    for w in 0..=n {
+        off[w + 1] = off[w] + counts[w];
+    }
+    drop(counts);
+    let mut pred = vec![0u32; off[n + 1] as usize];
+    {
+        let shared = SharedMut(pred.as_mut_ptr());
+        let off = &off;
+        (1..n + 1).into_par_iter().with_min_len(1 << 12).for_each(|w| {
+            let shared = &shared;
+            let id = r.vertex[w] as usize;
+            let at = off[w] as usize;
+            for (k, e) in (off[w]..off[w + 1]).zip(inb.offsets[id]..) {
+                let _ = k;
+                // SAFETY: each number writes its own range
+                unsafe { *shared.0.add(at + (k - off[w]) as usize) = dfs.pre[inb.refs[e as usize] as usize] };
+            }
+        });
+    }
+    let mut root = vec![0u64; (n + 1).div_ceil(64)];
+    for w in 1..=n {
+        if is_root(w) {
+            root[w / 64] |= 1 << (w % 64);
+        }
+    }
+    Preds { off, pred, root }
+}
+
+/// What the dominators' loop reads of a node at once, in one cache line rather than four arrays.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Node {
+    ancestor: u32,
+    label: u32,
+    semi: u32,
+    parent: u32,
+}
+
 /// Immediate dominators by Semi-NCA, as the Java `Dominators`: a GC root has only the virtual root as predecessor.
 /// Returns the immediate dominator of each preorder number.
-pub fn dominators(r: &Reachable, dfs: Dfs, inb: &Inbound) -> Vec<u32> {
+pub fn dominators(r: &Reachable, dfs: Dfs, p: Preds) -> Vec<u32> {
     let n = r.n + 1;
-    let Dfs { pre, parent: mut idom, is_root } = dfs;
-    let mut ancestor = idom.clone();
-    let mut semi: Vec<u32> = (0..n as u32).collect();
-    let mut label: Vec<u32> = (0..n as u32).collect();
+    let Dfs { pre, parent, is_root } = dfs;
+    drop(pre);
+    drop(is_root);
+    let mut node: Vec<Node> =
+        (0..n).into_par_iter().map(|w| Node { ancestor: parent[w], label: w as u32, semi: w as u32, parent: parent[w] }).collect();
+    drop(parent);
+    let Preds { off, pred, root } = p;
+    // how many predecessors ahead to start loading
+    const AHEAD: usize = 8;
     let mut path: Vec<u32> = Vec::with_capacity(64);
     for w in (1..n).rev() {
-        let id = r.vertex[w] as usize;
-        if bit(&is_root, id) {
-            semi[w] = 0;
+        if bit(&root, w) {
+            node[w].semi = 0;
             continue;
         }
         let linked = (w + 1) as u32;
-        let mut best = idom[w];
-        for e in inb.offsets[id]..inb.offsets[id + 1] {
-            let v = pre[inb.refs[e as usize] as usize];
+        let mut best = node[w].parent;
+        // last to first: the numbers go down, and so, from one node to the next, do the predecessors' places
+        for e in (off[w] as usize..off[w + 1] as usize).rev() {
+            if e >= AHEAD {
+                prefetch(&node[pred[e - AHEAD] as usize]);
+            }
+            let v = pred[e];
             let mut x = v;
-            if ancestor[x as usize] >= linked {
+            if node[x as usize].ancestor >= linked {
                 path.clear();
-                while ancestor[x as usize] >= linked {
+                while node[x as usize].ancestor >= linked {
                     path.push(x);
-                    x = ancestor[x as usize];
+                    x = node[x as usize].ancestor;
                 }
                 let mut top = x;
-                let mut top_label = label[x as usize];
+                let mut top_label = node[x as usize].label;
                 while let Some(y) = path.pop() {
-                    ancestor[y as usize] = ancestor[top as usize];
-                    if semi[top_label as usize] < semi[label[y as usize] as usize] {
-                        label[y as usize] = top_label;
+                    node[y as usize].ancestor = node[top as usize].ancestor;
+                    if node[top_label as usize].semi < node[node[y as usize].label as usize].semi {
+                        node[y as usize].label = top_label;
                     } else {
-                        top_label = label[y as usize];
+                        top_label = node[y as usize].label;
                     }
                     top = y;
                 }
             }
-            best = best.min(semi[label[v as usize] as usize]);
+            best = best.min(node[node[v as usize].label as usize].semi);
         }
-        semi[w] = best;
+        node[w].semi = best;
     }
-    drop(ancestor);
-    drop(label);
-    drop(pre);
-    drop(is_root);
+    drop(pred);
+    drop(off);
+    // the dominator of w is the nearest ancestor of it at or above its semidominator; those before w are final
+    let mut idom = vec![0u32; n];
     for w in 1..n {
-        let mut d = idom[w];
-        while d > semi[w] {
+        let (mut d, semi) = (node[w].parent, node[w].semi);
+        while d > semi {
             d = idom[d as usize];
         }
         idom[w] = d;
