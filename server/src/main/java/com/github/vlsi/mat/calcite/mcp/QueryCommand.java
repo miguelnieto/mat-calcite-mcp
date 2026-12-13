@@ -79,6 +79,14 @@ public final class QueryCommand {
   private record Named(String name, String sql) {
   }
 
+  /**
+   * A query's heading and its SQL. The document's lines end in \n on every system, as the tables' do; println would
+   * end some in \r\n on Windows.
+   */
+  private static String heading(Named q) {
+    return "## " + q.name + "\n\n```sql\n" + q.sql.strip() + "\n```\n\n";
+  }
+
   private int run(String[] args) {
     File dump = null;
     String inline = null;
@@ -177,8 +185,7 @@ public final class QueryCommand {
     int failed = 0;
     try {
       if (outDir == null) {
-        out.println("# Queries on " + dump.getName());
-        out.println();
+        out.print("# Queries on " + dump.getName() + "\n\n");
       }
       for (Named q : queries) {
         long t = System.nanoTime();
@@ -188,15 +195,7 @@ public final class QueryCommand {
           if (outDir == null) {
             StringWriter text = new StringWriter();
             summary = runQuery(snapshot, q.sql, limit, false, text);
-            out.println("## " + q.name);
-            out.println();
-            out.println("```sql");
-            out.println(q.sql.strip());
-            out.println("```");
-            out.println();
-            out.print(text);
-            out.println(summary);
-            out.println();
+            out.print(heading(q) + text + summary + "\n\n");
           } else {
             File file = new File(outDir, q.name.replaceAll("\\.sql$", "") + "." + format);
             Path temp = Files.createTempFile(outDir.toPath(), "." + file.getName() + ".", ".tmp");
@@ -215,14 +214,7 @@ public final class QueryCommand {
           error = e.getMessage() == null ? e.toString() : e.getMessage();
           summary = null;
           if (outDir == null) {
-            out.println("## " + q.name);
-            out.println();
-            out.println("```sql");
-            out.println(q.sql.strip());
-            out.println("```");
-            out.println();
-            out.println("Error: " + error.replace("\n", " "));
-            out.println();
+            out.print(heading(q) + "Error: " + error.replace("\n", " ") + "\n\n");
           }
         }
         double seconds = (System.nanoTime() - t) / 1e9;
