@@ -21,7 +21,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: hprof-indexer <dump.hprof> [--out PREFIX] [--model] [--report] [--threads N]
+const USAGE: &str = "usage: hprof-indexer <dump.hprof> [--out PREFIX] [--model] [--report [--identical-objects]] [--threads N]
 
 Writes the index files Eclipse MAT builds when it first opens an HPROF heap dump, except the master .index:
 idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
@@ -29,6 +29,9 @@ idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
   --out      path prefix of the files (default: the dump's path without its extension, and a dot, as MAT)
   --report   also write PREFIXreport.md: what MAT's System Overview and Leak Suspects reports tell, as one Markdown
              file (see src/report.rs)
+  --identical-objects
+             with --report: also find the instances of a class with the same field values (12 bytes per instance
+             while they are grouped, about a second for 40 million objects)
   --model    also write PREFIXrsmodel: classes, GC roots and threads, from which the Java side writes the master
              index (see src/model.rs)
   --threads  worker threads (default: all cores)
@@ -67,7 +70,7 @@ fn default_prefix(dump: &Path) -> String {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut path, mut prefix, mut with_model, mut with_report) = (None, None, false, false);
+    let (mut path, mut prefix, mut with_model, mut with_report, mut identical) = (None, None, false, false, false);
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
@@ -86,6 +89,7 @@ fn main() {
             "--out" => prefix = Some(value()),
             "--model" => with_model = true,
             "--report" => with_report = true,
+            "--identical-objects" => identical = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -102,7 +106,11 @@ fn main() {
         std::process::exit(2);
     };
     let prefix = prefix.unwrap_or_else(|| default_prefix(&path));
-    if let Err(e) = run(&path, &prefix, with_model, with_report) {
+    if identical && !with_report {
+        eprintln!("--identical-objects needs --report\n{USAGE}");
+        std::process::exit(2);
+    }
+    if let Err(e) = run(&path, &prefix, with_model, with_report, identical) {
         eprintln!("{e}");
         std::process::exit(match e {
             Fail::Unsupported(_) => 3,
@@ -111,7 +119,7 @@ fn main() {
     }
 }
 
-fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()> {
+fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool, identical: bool) -> Res<()> {
     let start = Instant::now();
     let mut last = start;
     sample_anon();
@@ -270,6 +278,7 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
                     gc_roots: root_ids.len(),
                     heap: heap.as_ref(),
                     paths: paths.as_ref(),
+                    identical,
                 },
             )?;
             phase("heap report");

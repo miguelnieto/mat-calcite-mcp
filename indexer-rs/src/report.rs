@@ -75,6 +75,8 @@ pub struct Input<'a, 'd> {
     pub heap: Option<&'a Heap<'a>>,
     /// Paths from GC roots, when `inbound.index` could be read back too.
     pub paths: Option<&'a Paths<'a, 'a>>,
+    /// Whether to find identical objects (`--identical-objects`).
+    pub identical: bool,
 }
 
 /// What every section needs.
@@ -1123,6 +1125,14 @@ fn fx_hash(class: u32, data: &[u8]) -> u64 {
 /// `new Object()` locks) are left out.
 fn identical_objects(c: &Ctx, out: &mut String) {
     let Some(h) = c.i.heap else { return };
+    if !c.i.identical {
+        let _ = writeln!(
+            out,
+            "## Identical objects\n\nNot looked for: `--identical-objects` adds the instances of a class with the same \
+             field values, and what keeping one of each would free.\n"
+        );
+        return;
+    }
     let r = c.i.r;
     let classes: HashSet<u32> = c
         .class_idx

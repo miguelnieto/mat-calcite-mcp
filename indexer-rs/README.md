@@ -148,7 +148,7 @@ stacks), with MAT's rules, so the numbers are MAT's:
   string's characters are hashed where they lie in the dump, in parallel, then strings of an equal hash are grouped by
   their characters, so a collision cannot merge two values
 - duplicate classes (`duplicate_classes`): class names defined by more than one class loader, with the loaders
-- identical objects (MAT has no such query): instances of the same class with the same value in every field, a
+- identical objects, only with `--identical-objects` (MAT has no such query): instances of the same class with the same value in every field, a
   reference being the same when it is to the same object, such as equal `Integer`s or `Date`s, empty collections, or
   nodes holding the same item. Their bytes in the dump are hashed with their class, in parallel (12 bytes per instance
   while they are grouped), then equal hashes are compared byte for byte. It gives what keeping one of each value would
@@ -168,8 +168,8 @@ from `inbound.index`, skipping a referrer that holds the object only through `Re
 visited at most in all); MAT searches all of them, so on a big group the counts are of that sample, and when several
 paths are equally short the one chosen may differ from MAT's.
 
-It takes 2.6 s on orderly40m (5.0 M strings) and 1.6 s on random28m (1.7 M strings): about 0.6 s of it for the
-duplicate strings and 1.1 s for the identical objects on orderly40m; plus 2–3.6 s for the classes' retained sizes,
+It takes 1.5 s on orderly40m (5.0 M strings) and 1.1 s on random28m (1.7 M strings), of which the duplicate strings
+are 0.6 and 0.4 s; `--identical-objects` adds 1.1 and 0.5 s; plus 2–3.6 s for the classes' retained sizes,
 which `--model` computes anyway. It does not raise the peak memory: the duplicate strings take 16 bytes per string
 and the identical objects 12 per instance while they are grouped, one after the other (2.4 GB at most on
 orderly40m, whose peak is 2.9 GB). MAT's `group_by_value` on the 1.7 M strings of random28m takes 8.7 s, on one thread. A server test checks its
@@ -182,8 +182,8 @@ org.eclipse.mat.api:overview`, 8 GB heap), run on the same index files so that M
 
 | Dump | MAT: both reports, including reopening the dump | `--report` |
 |---|---|---|
-| orderly40m (40 M objects) | 36 s | 0.9 s (2.6 s with duplicate strings and identical objects) |
-| random28m (20.5 M reachable) | 34 s | 0.7 s (1.6 s with duplicate strings and identical objects) |
+| orderly40m (40 M objects) | 36 s | 0.9 s (1.5 s with duplicate strings, 2.6 s with identical objects too) |
+| random28m (20.5 M reachable) | 34 s | 0.7 s (1.1 s with duplicate strings, 1.6 s with identical objects too) |
 
 On orderly40m MAT's suspect is the same: the main thread retains 1,219,912,968 bytes, accumulated in a
 `java.lang.Object[]`, with the same objects and sizes by class. MAT's report time grows with the dump (its queries read

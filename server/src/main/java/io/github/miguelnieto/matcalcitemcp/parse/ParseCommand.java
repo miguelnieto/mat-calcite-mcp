@@ -39,7 +39,8 @@ public final class ParseCommand {
   public static final String OPTION = "--parse";
 
   private static final String USAGE = String.join(System.lineSeparator(),
-      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer> [--report]] <heap dump>...",
+      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer> [--report [--identical-objects]]]",
+      "       <heap dump>...",
       "",
       "Builds the index files Eclipse MAT needs for each heap dump (HPROF), next to the dump, so that the MCP",
       "server opens the dump without parsing it.",
@@ -48,7 +49,8 @@ public final class ParseCommand {
       "  --rust    (experimental) read the dump with the Rust indexer of indexer-rs at this path, which",
       "            writes the same files faster; dumps it does not handle go to the Java parser",
       "  --report  (experimental, with --rust) also write <dump>.report.md: what MAT's System Overview and Leak",
-      "            Suspects reports tell, as one Markdown file",
+      "            Suspects reports tell, with duplicate strings and classes, as one Markdown file",
+      "  --identical-objects  (with --report) also find the instances of a class with the same field values",
       "",
       "Give the JVM enough heap for the dump, up to 150 bytes per object (-Xmx).");
 
@@ -89,6 +91,7 @@ public final class ParseCommand {
     boolean force = false;
     File rust = null;
     boolean report = false;
+    boolean identical = false;
     List<File> dumps = new ArrayList<>();
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
@@ -107,6 +110,8 @@ public final class ParseCommand {
         }
       } else if ("--report".equals(a)) {
         report = true;
+      } else if ("--identical-objects".equals(a)) {
+        identical = true;
       } else if ("--help".equals(a) || "-h".equals(a)) {
         out.println(USAGE);
         return 0;
@@ -122,6 +127,10 @@ public final class ParseCommand {
       err.println(USAGE);
       return 2;
     }
+    if (identical && !report) {
+      err.println("--identical-objects needs --report: it is a section of the heap report");
+      return 2;
+    }
     if (report && rust == null) {
       err.println("--report needs --rust: the report is written by the Rust indexer");
       return 2;
@@ -129,7 +138,7 @@ public final class ParseCommand {
     int exit = 0;
     for (File dump : dumps) {
       try {
-        parse(dump, force, rust, report);
+        parse(dump, force, rust, report, identical);
       } catch (Failure e) {
         err.println("error: " + dump + ": " + e.getMessage());
         exit = 1;
@@ -187,7 +196,7 @@ public final class ParseCommand {
     return result;
   }
 
-  private void parse(File dump, boolean force, File rust, boolean report) throws Exception {
+  private void parse(File dump, boolean force, File rust, boolean report, boolean identical) throws Exception {
     if (!dump.isFile()) {
       throw new Failure("no such file");
     }
@@ -216,7 +225,8 @@ public final class ParseCommand {
         if (rust != null) {
           try {
             inWorkDirectory(dump, prefix, progress, force,
-                workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress, report));
+                workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress, report,
+                    identical));
             return;
           } catch (RustIndexer.Unsupported e) {
             out.println("Using the Java parser, because the Rust indexer does not handle the dump: " + e.getMessage());

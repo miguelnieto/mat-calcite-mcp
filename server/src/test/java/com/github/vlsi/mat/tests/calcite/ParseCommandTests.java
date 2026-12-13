@@ -159,11 +159,15 @@ public class ParseCommandTests {
     Run usage = parse("--report", dump.getAbsolutePath());
     Assert.assertEquals(usage.err, 2, usage.exit);
     Assert.assertTrue(usage.err, usage.err.contains("--report needs --rust"));
+    usage = parse("--rust", rust, "--identical-objects", dump.getAbsolutePath());
+    Assert.assertEquals(usage.err, 2, usage.exit);
+    Assert.assertTrue(usage.err, usage.err.contains("--identical-objects needs --report"));
     Run run = parse("--rust", rust, "--report", dump.getAbsolutePath());
     Assert.assertEquals(run.out + run.err, 0, run.exit);
     Path reportFile = Path.of(prefix(dump) + "report.md");
     Assert.assertTrue(run.out, run.out.contains("Report: " + reportFile));
     String report = Files.readString(reportFile);
+    Assert.assertTrue(report, report.contains("## Identical objects\n\nNot looked for: `--identical-objects` adds"));
     for (String section : List.of("## Overview", "## Leak suspects", "## Top consumers", "## Class histogram",
         "## Duplicate strings", "## Duplicate classes", "## Threads")) {
       Assert.assertTrue(section, report.contains("\n" + section + "\n"));
@@ -217,7 +221,8 @@ public class ParseCommandTests {
     String rust = rustIndexer();
     File dir = matTestDumps();
     for (String name : MAT_SINGLE_DUMPS) {
-      File dump = compareWithMatIn(name + "/rust/", new File(dir, name), "--rust", rust, "--report");
+      File dump = compareWithMatIn(name + "/rust/", new File(dir, name), "--rust", rust, "--report",
+          "--identical-objects");
       String report = Files.readString(Path.of(prefix(dump) + "report.md"));
       ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
       try {
@@ -286,7 +291,7 @@ public class ParseCommandTests {
     java.lang.ref.Reference.reachabilityFence(local);
     otherHolder = null;
 
-    Run run = parse("--rust", rust, "--report", dump.getAbsolutePath());
+    Run run = parse("--rust", rust, "--report", "--identical-objects", dump.getAbsolutePath());
     Assert.assertEquals(run.out + run.err, 0, run.exit);
     String report = Files.readString(Path.of(prefix(dump) + "report.md"));
     ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
@@ -444,6 +449,9 @@ public class ParseCommandTests {
    * when it is to the same address. Strings, java.lang.Class instances and instances without fields are left out.
    */
   private static void assertIdenticalObjectsMatchMat(String report, ISnapshot snapshot) throws Exception {
+    if (report.contains("## Identical objects\n\nNot looked for")) {
+      return;
+    }
     Map<List<Object>, long[]> alike = new HashMap<>();
     for (int id = 0; id < snapshot.getSnapshotInfo().getNumberOfObjects(); id++) {
       if (snapshot.isArray(id) || snapshot.isClass(id)
