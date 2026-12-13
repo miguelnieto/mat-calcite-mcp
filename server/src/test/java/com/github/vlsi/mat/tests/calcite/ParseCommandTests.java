@@ -230,7 +230,8 @@ public class ParseCommandTests {
 
   /**
    * A file of two dumps (the hprof agent's) and a gzipped dump are not for the Rust indexer: it says so, and the Java
-   * side goes on as without it, with no report. MAT itself needs to be told which of two dumps to open.
+   * side goes on as without it, with no report. Of two dumps, MAT indexes the one MAT_HPROF_DUMP_NR names, so the
+   * command asks for it.
    */
   @Test
   public void rustIndexerLeavesDumpsItDoesNotHandleToTheOtherParsers() throws Exception {
@@ -241,7 +242,7 @@ public class ParseCommandTests {
     Assert.assertEquals(run.out + run.err, 1, run.exit);
     Assert.assertTrue(run.out, run.out.contains("the Rust indexer does not handle the dump: the file holds 2 heap dumps"));
     Assert.assertTrue(run.out, run.out.contains("No report: "));
-    Assert.assertTrue(run.err, run.err.contains("2 heap dumps found"));
+    Assert.assertTrue(run.err, run.err.contains("the file holds 2 heap dumps: choose one with -DMAT_HPROF_DUMP_NR=#1"));
     Assert.assertEquals(Map.of(two.getName(), two.lastModified()).keySet(),
         files(two.getParentFile()).keySet().stream().filter(n -> !n.endsWith(".log.index"))
             .collect(java.util.stream.Collectors.toSet()));

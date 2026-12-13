@@ -14,6 +14,11 @@
   the command line, without an MCP client: one query, or every `.sql` file of a folder, to standard output as one
   Markdown document or to one Markdown or CSV file per query. See
   [Run SQL queries from the command line](README.md#run-sql-queries-from-the-command-line).
+- Experimental: `--parse --rust <hprof-indexer>` indexes with a separate program in Rust (`indexer-rs/`, built with
+  cargo), which writes the same files as MAT five to six times faster than MAT's first open, with about 70 to 80
+  bytes per object; `--report` adds `dump.report.md`, MAT's leak suspects and system overview as one Markdown file,
+  in under a second. See [Faster indexing with the Rust indexer](README.md#faster-indexing-with-the-rust-indexer-experimental)
+  and [Memory](README.md#memory).
 
 ## [0.2.0] - 2026-11-07
 

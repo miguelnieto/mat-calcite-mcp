@@ -233,6 +233,11 @@ public final class ParseCommand {
         }
       }
     }
+    // MAT indexes one dump of a file of several, and fails unless told which
+    if (reason.startsWith("the file holds ") && System.getProperty("MAT_HPROF_DUMP_NR") == null) {
+      throw new Failure(reason + ": choose one with -DMAT_HPROF_DUMP_NR=#1 (or #2, ...) before -jar, and MAT's"
+          + " parser indexes it");
+    }
     // MAT's own parser takes its own lock
     out.println("Using MAT's own parser, because " + reason);
     matParse(dump, prefix, progress, force);
