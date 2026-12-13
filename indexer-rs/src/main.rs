@@ -132,6 +132,8 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool) -> Res<()
     let file = File::open(path)?;
     // SAFETY: the dump must not change while it is read.
     let data = unsafe { memmap2::Mmap::map(&file)? };
+    // the whole dump is read in order (memmap2 has madvise on Unix only)
+    #[cfg(unix)]
     let _ = data.advise(memmap2::Advice::Sequential);
     let dump = parse::open(&data)?;
     phase("read the record headers");

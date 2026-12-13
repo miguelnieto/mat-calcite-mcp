@@ -8,6 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 pub struct HugePages;
 
 /// Allocations from this size on are asked to use huge pages.
+#[cfg(target_os = "linux")]
 const LARGE: usize = 4 << 20;
 
 #[cfg(target_os = "linux")]
