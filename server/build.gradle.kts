@@ -97,13 +97,16 @@ val indexers by tasks.registering(Sync::class) {
     }
 }
 
-// The Claude Code skill, for --skill and --install-skill: the jar carries the one of its own version
+// The Claude Code skill and the long guide, for --skill, --install-skill and --guide: the jar carries those of its
+// own version
 val skills = rootProject.file("skills")
+val guide = rootProject.file("docs/querying.md")
 
 tasks.jar {
     from(embedded) { into("lib") }
     from(indexers) { into("hprof-indexer") }
     from(skills) { into("skills") }
+    from(guide) { into("docs") }
     bundle {
         // bnd.bnd builds Bundle-ClassPath from this list
         properties.put("embedded.jars", provider { embedded.joinToString(",") { "lib/${it.name}" } })
@@ -132,6 +135,7 @@ val testBundle by tasks.registering(Bundle::class) {
     from(embedded) { into("lib") }
     from(indexers) { into("hprof-indexer") }
     from(skills) { into("skills") }
+    from(guide) { into("docs") }
     bundle {
         bndfile.set(file("test.bnd"))
         classpath(sourceSets.test.get().compileClasspath)

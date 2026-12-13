@@ -9,9 +9,10 @@
   the index files short of about 60, and says what is missing, instead of being killed by the system partway through.
 - `--parse --rust --low-memory`: when the memory is short but the system's free swap makes up the rest, index anyway,
   slower. `--no-memory-check` skips the check. The README's Memory section gives the memory to plan per GB of dump.
-- The jar carries the Claude Code skill of its version, `SKILL.md` and the long guide `querying.md`, which moved
-  from `docs/` into the skill's folder: `--install-skill [<skills folder>]` writes them to
-  `~/.claude/skills/mat-heap-analysis/` (or the folder given), and `--skill` prints `SKILL.md`. The skill now
+- The jar carries the Claude Code skill and the long guide (`docs/querying.md`) of its version, with that version
+  in their commands: `--install-skill [<skills folder>]` writes the skill to `~/.claude/skills/mat-heap-analysis/`
+  (or the folder given), `--skill` prints it, and `--guide` prints the guide, which the skill has the assistant
+  run for the details. The skill now
   gives ready-to-run commands to index a large dump (`--parse --rust --report`, `--low-memory`), says to read
   `<dump>.report.md` first, and shows `--query` with a folder of `.sql` files.
 

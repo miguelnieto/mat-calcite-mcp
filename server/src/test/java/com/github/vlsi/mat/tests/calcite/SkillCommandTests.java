@@ -15,14 +15,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Comparator;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-/** {@code --skill} and {@code --install-skill}: the jar carries the repository's skill, with its own version. */
+/** {@code --skill}, {@code --install-skill} and {@code --guide}: the jar carries the repository's skill and long guide,
+ * with its own version. */
 public class SkillCommandTests {
-  /** The repository's skill folder (test.bndrun gives it). */
-  private static final Path SOURCE = Paths.get(System.getProperty("test.skills", "../skills"), "mat-heap-analysis");
+  /** The repository's skill and guide (test.bndrun gives their folders). */
+  private static final Path SKILL =
+      Paths.get(System.getProperty("test.skills", "../skills"), "mat-heap-analysis", "SKILL.md");
+  private static final Path GUIDE = Paths.get(System.getProperty("test.docs", "../docs"), "querying.md");
 
   private Path directory;
   private final ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -62,44 +66,41 @@ public class SkillCommandTests {
   }
 
   /** The repository's file with the jar's x.y.z for {@code <version>}, as the jar's must be. */
-  private static void assertSameFile(String name, String version, String text) throws IOException {
-    String source = Files.readString(SOURCE.resolve(name));
-    Assert.assertTrue(name + " has version placeholders", source.contains("<version>"));
-    Assert.assertEquals(name, source.replace("<version>", version), text);
-  }
-
-  @Test
-  public void carriesEveryFileOfTheRepositorysSkill() throws IOException {
-    try (Stream<Path> files = Files.list(SOURCE)) {
-      Assert.assertEquals(SkillCommand.FILES.stream().sorted().toList(),
-          files.map(p -> p.getFileName().toString()).sorted().toList());
-    }
+  private static void assertSameFile(Path source, String version, String text) throws IOException {
+    String expected = Files.readString(source);
+    Assert.assertTrue(source + " has version placeholders", expected.contains("<version>"));
+    Assert.assertEquals(source.toString(), expected.replace("<version>", version), text);
   }
 
   @Test
   public void printsTheRepositorysSkillWithTheJarsVersion() throws IOException {
     String version = version();
     Assert.assertEquals(out(err), 0, run("--skill"));
-    assertSameFile("SKILL.md", version, out(out));
+    assertSameFile(SKILL, version, out(out));
+  }
+
+  @Test
+  public void printsTheRepositorysGuideWithTheJarsVersion() throws IOException {
+    String version = version();
+    Assert.assertEquals(out(err), 0, run("--guide"));
+    assertSameFile(GUIDE, version, out(out));
   }
 
   @Test
   public void installsTheSkillWhereClaudeCodeLooksAndReplacesAnOlderOne() throws IOException {
     String version = version();
-    Path folder = directory.resolve("mat-heap-analysis");
+    Path file = directory.resolve("mat-heap-analysis").resolve("SKILL.md");
     Assert.assertEquals(out(err), 0, run("--install-skill", directory.toString()));
-    Assert.assertTrue(out(out), out(out).startsWith("Installed the mat-heap-analysis skill (SKILL.md, querying.md): "));
-    for (String name : SkillCommand.FILES) {
-      assertSameFile(name, version, Files.readString(folder.resolve(name)));
+    Assert.assertTrue(out(out), out(out).startsWith("Installed the mat-heap-analysis skill: "));
+    assertSameFile(SKILL, version, Files.readString(file));
+    try (Stream<Path> files = Files.list(file.getParent())) {
+      Assert.assertEquals(List.of("SKILL.md"), files.map(p -> p.getFileName().toString()).toList());
     }
 
-    Files.writeString(folder.resolve("SKILL.md"), "an older skill");
-    Files.writeString(folder.resolve("querying.md"), "an older guide");
+    Files.writeString(file, "an older skill");
     Assert.assertEquals(out(err), 0, run("--install-skill", directory.toString()));
-    Assert.assertTrue(out(out), out(out).startsWith("Replaced the mat-heap-analysis skill "));
-    for (String name : SkillCommand.FILES) {
-      assertSameFile(name, version, Files.readString(folder.resolve(name)));
-    }
+    Assert.assertTrue(out(out), out(out).startsWith("Replaced the mat-heap-analysis skill: "));
+    assertSameFile(SKILL, version, Files.readString(file));
   }
 
   @Test
@@ -107,6 +108,7 @@ public class SkillCommandTests {
     Assert.assertEquals(2, run("--skill", "extra"));
     Assert.assertTrue(out(err), out(err).contains("unexpected argument: extra"));
     Assert.assertEquals(2, run("--install-skill", directory.toString(), "extra"));
+    Assert.assertEquals(2, run("--guide", "extra"));
     Assert.assertEquals(0, run("--install-skill", "--help"));
     Assert.assertTrue(out(out), out(out).startsWith("usage: java -jar mat-calcite-mcp.jar --skill"));
     Assert.assertFalse("--help installs nothing", Files.exists(directory.resolve("mat-heap-analysis")));

@@ -11,40 +11,41 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
 /**
- * {@code --skill} and {@code --install-skill}: the Claude Code skill this jar carries ({@code skills/mat-heap-analysis}
- * of the repository as built with it: {@code SKILL.md} and the long guide it points to), printed or written where
- * Claude Code looks for skills, so that the skill matches the jar. Their {@code <version>} placeholders become the
- * jar's version, which makes their commands ready to run.
+ * {@code --skill}, {@code --install-skill} and {@code --guide}: the Claude Code skill this jar carries
+ * ({@code skills/mat-heap-analysis/SKILL.md} of the repository as built with it), printed or written where Claude Code
+ * looks for skills, and the long guide the skill points to ({@code docs/querying.md}), printed; so that both match
+ * the jar. Their {@code <version>} placeholders become the jar's version, which makes their commands ready to run.
  */
 public final class SkillCommand {
   public static final String PRINT = "--skill";
   public static final String INSTALL = "--install-skill";
+  public static final String GUIDE = "--guide";
   static final String NAME = "mat-heap-analysis";
-  /** The skill's files, SKILL.md first; the tests check that they are those of the repository's folder. */
-  public static final List<String> FILES = List.of("SKILL.md", "querying.md");
+  /** Where the jar carries them (server/build.gradle.kts). */
+  public static final String SKILL = "/skills/" + NAME + "/SKILL.md";
+  public static final String GUIDE_FILE = "/docs/querying.md";
 
   private static final String USAGE = String.join(System.lineSeparator(),
       "usage: java -jar mat-calcite-mcp.jar --skill",
       "       java -jar mat-calcite-mcp.jar --install-skill [<skills folder>]",
+      "       java -jar mat-calcite-mcp.jar --guide",
       "",
-      "The Claude Code skill for heap dump analysis with this server, as this jar's version has it.",
+      "The Claude Code skill for heap dump analysis with this server, and the long guide it points to, as this",
+      "jar's version has them.",
       "",
-      "  --skill          print its SKILL.md",
-      "  --install-skill  write its files (" + String.join(", ", FILES) + ") to <skills folder>/" + NAME + "/,",
-      "                   replacing older ones; the folder is ~/.claude/skills by default (a project's",
-      "                   .claude/skills for one project). With Docker, mount the folder:",
-      "                   docker run --rm --user \"$(id -u):$(id -g)\" -v ~/.claude/skills:/skills <image> --install-skill /skills");
+      "  --skill          print the skill's SKILL.md",
+      "  --install-skill  write it to <skills folder>/" + NAME + "/SKILL.md, replacing an older one; the folder",
+      "                   is ~/.claude/skills by default (a project's .claude/skills for one project)",
+      "  --guide          print the long guide: the SQL dialect, the functions, recipes, every tool, gotchas");
 
   private SkillCommand() {
   }
 
   public static boolean isSkill(String[] args) {
-    return args != null && args.length > 0 && (PRINT.equals(args[0]) || INSTALL.equals(args[0]));
+    return args != null && args.length > 0
+        && (PRINT.equals(args[0]) || INSTALL.equals(args[0]) || GUIDE.equals(args[0]));
   }
 
   /** Runs the command: 0 done, 1 error, 2 usage. */
@@ -61,45 +62,39 @@ public final class SkillCommand {
       err.println(USAGE);
       return 2;
     }
-    Map<String, String> files = new LinkedHashMap<>();
+    String text;
     try {
-      for (String name : install ? FILES : FILES.subList(0, 1)) {
-        files.put(name, file(name));
-      }
+      text = text(GUIDE.equals(args[0]) ? GUIDE_FILE : SKILL);
     } catch (IOException e) {
       err.println("error: " + e.getMessage());
       return 1;
     }
     if (!install) {
-      out.print(files.get(FILES.get(0)));
+      out.print(text);
       out.flush();
       return 0;
     }
-    Path folder = (args.length > 1 ? Paths.get(args[1])
-        : Paths.get(System.getProperty("user.home"), ".claude", "skills")).resolve(NAME);
-    boolean replaced = Files.exists(folder.resolve(FILES.get(0)));
-    for (Map.Entry<String, String> f : files.entrySet()) {
-      Path file = folder.resolve(f.getKey());
-      try {
-        Files.createDirectories(folder);
-        Files.write(file, f.getValue().getBytes(StandardCharsets.UTF_8));
-      } catch (IOException e) {
-        err.println("error: cannot write " + file + ": " + e);
-        return 1;
-      }
+    Path folder = args.length > 1 ? Paths.get(args[1])
+        : Paths.get(System.getProperty("user.home"), ".claude", "skills");
+    Path file = folder.resolve(NAME).resolve("SKILL.md");
+    try {
+      boolean replaced = Files.exists(file);
+      Files.createDirectories(file.getParent());
+      Files.write(file, text.getBytes(StandardCharsets.UTF_8));
+      out.println((replaced ? "Replaced " : "Installed ") + "the " + NAME + " skill: " + file.toAbsolutePath());
+      return 0;
+    } catch (IOException e) {
+      err.println("error: cannot write " + file + ": " + e);
+      return 1;
     }
-    out.println((replaced ? "Replaced " : "Installed ") + "the " + NAME + " skill (" + String.join(", ", FILES)
-        + "): " + folder.toAbsolutePath());
-    return 0;
   }
 
-  /** A file of the skill, with the jar's version for {@code <version>}. */
-  static String file(String name) throws IOException {
-    String resource = "/skills/" + NAME + "/" + name;
+  /** A file the jar carries, with the jar's version for {@code <version>}. */
+  static String text(String resource) throws IOException {
     String text;
     try (InputStream in = SkillCommand.class.getResourceAsStream(resource)) {
       if (in == null) {
-        throw new IOException("this jar does not carry the skill's " + resource);
+        throw new IOException("this jar does not carry " + resource);
       }
       text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }

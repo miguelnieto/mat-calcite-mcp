@@ -14,12 +14,13 @@
 # The tests open dumps/mvn1m_jdk18.hprof next to this file; MAT's preferences go to build/. The --rust tests run the
 # Rust indexer at rust.indexer (see server/build.gradle.kts), and are skipped when it is not built; others use the
 # dumps of MAT's own tests at mat.test.dumps, and are skipped without them; the skill tests compare the jar's skill
-# with the one in skills/ at test.skills
+# and guide with those in skills/ and docs/
 -runproperties: \
     osgi.framework.useSystemProperties=true,\
     osgi.instance.area=${.}/build/test-workspace,\
     test.dumps=${.}/dumps,\
     test.skills=${.}/../skills,\
+    test.docs=${.}/../docs,\
     rust.indexer=${rust.indexer},\
     mat.test.dumps=${mat.test.dumps}
 -runbundles: \

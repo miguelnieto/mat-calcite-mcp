@@ -264,20 +264,23 @@ calls: find the biggest maps with `sql_query`, then ask `path_to_gc_roots` why o
 
 ### Guides for the assistant
 
-- [`skills/mat-heap-analysis/querying.md`](skills/mat-heap-analysis/querying.md): the SQL dialect, the table functions, the Calcite features that work
+- [`docs/querying.md`](docs/querying.md): the SQL dialect, the table functions, the Calcite features that work
   (`QUALIFY`, `ASOF JOIN`, window frames, bitwise operators) and those that don't, and investigation recipes. Every
   query in it was run against a real dump.
-- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): a Claude Code skill, `SKILL.md`, which says which
-  tool answers which question and gives the commands to index a large dump and to run SQL from a shell, with the
-  long guide above next to it for the assistant to read when it needs the details. The jar carries both files of its
-  own version, with that version in their commands, and installs them where Claude Code loads them when you ask
-  about a heap dump:
+- [`skills/mat-heap-analysis`](skills/mat-heap-analysis/SKILL.md): a short Claude Code skill, which says which tool
+  answers which question and gives the commands to index a large dump and to run SQL from a shell; for the details
+  it has the assistant run `--guide`.
 
-      java -jar mat-calcite-mcp-<version>.jar --install-skill                 # to ~/.claude/skills
-      java -jar mat-calcite-mcp-<version>.jar --install-skill .claude/skills  # for one project
-      docker run --rm --user "$(id -u):$(id -g)" -v ~/.claude/skills:/skills ghcr.io/miguelnieto/mat-calcite-mcp:<version> --install-skill /skills
+The jar carries both of its own version, with that version in their commands. `--install-skill` installs the skill
+where Claude Code loads it when you ask about a heap dump, `--skill` prints it, and `--guide` prints the long guide:
 
-  Installing again replaces them, so do so after an upgrade. `--skill` prints `SKILL.md` alone.
+    java -jar mat-calcite-mcp-<version>.jar --install-skill                 # to ~/.claude/skills
+    java -jar mat-calcite-mcp-<version>.jar --install-skill .claude/skills  # for one project
+    java -jar mat-calcite-mcp-<version>.jar --guide
+    docker run --rm ghcr.io/miguelnieto/mat-calcite-mcp:<version> --skill > ~/.claude/skills/mat-heap-analysis/SKILL.md
+
+Installing again replaces it, so do so after an upgrade. With Docker, create the folder first
+(`mkdir -p ~/.claude/skills/mat-heap-analysis`).
 
 ### Files it writes
 
