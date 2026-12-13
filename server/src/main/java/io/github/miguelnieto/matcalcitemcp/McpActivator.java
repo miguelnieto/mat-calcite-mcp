@@ -16,7 +16,8 @@ import org.osgi.util.tracker.ServiceTracker;
  * Runs the MCP server on stdio once the framework is up, and exits the JVM when stdin closes. It replaces the
  * Equinox application entry point of the mat-calcite-plugin, which a MAT install started with
  * {@code -application MatCalcitePlugin.mcp}. With {@code --parse} on the command line it indexes heap dumps instead
- * ({@link ParseCommand}) and exits.
+ * ({@link ParseCommand}) and exits; likewise {@code --query} ({@link QueryCommand}), and {@code --skill} or
+ * {@code --install-skill} ({@link SkillCommand}).
  */
 public class McpActivator implements BundleActivator {
   private static final long PLATFORM_WAIT_MILLIS = 30_000;
@@ -26,6 +27,15 @@ public class McpActivator implements BundleActivator {
   @Override
   public void start(BundleContext context) {
     String[] args = launcherArguments(context);
+    if (SkillCommand.isSkill(args)) {
+      // needs neither MAT nor the platform
+      new Thread(() -> {
+        int exitCode = SkillCommand.run(args, System.out, System.err);
+        System.out.flush();
+        System.exit(exitCode);
+      }, "mat-calcite-mcp skill").start();
+      return;
+    }
     // Not on the framework's start thread, which must return; the server runs until stdin closes
     Thread thread = ParseCommand.isParse(args)
         ? new Thread(() -> command(context, () -> ParseCommand.run(args, System.out, System.err)), "mat-calcite-mcp parse")
