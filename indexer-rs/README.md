@@ -31,6 +31,9 @@ own parser may handle.
 
     bench/compare.sh ../server/build/distributions/executable/mat-calcite-mcp.jar dump.hprof /tmp/work -Xmx7g
 
+`bench/check.sh` indexes a dump again with `--parse --rust` and compares the files with those of an earlier
+`compare.sh` run, without running the Java `--parse` again.
+
 `bench/MakeDump.java` writes benchmark dumps of an orderly or a randomly linked heap:
 
     java -Xmx6g bench/MakeDump.java orderly 40 target/bench/orderly40m.hprof
@@ -44,14 +47,35 @@ when it is not built.
 
 On an 8-core machine with 15 GB of memory, dumps in the page cache, 2026-12-12. Java 27, with `-Xmx7g -XX:+UseParallelGC`.
 Wall times, end to end (starting the JVM, writing every file, checking that MAT opens the dump); median of 3 runs,
-except MAT's first open (one run). The desktop was in use, with a load average of 3 to 5.
+except MAT's first open (one run). The desktop was in use, with a load average of 3 to 6.
 
 | Dump | Objects (reachable) | MAT's first open | Java `--parse` | `--parse --rust` |
 |---|---|---|---|---|
-| 1.8 GB, orderly | 40.2 M (40.1 M) | 97.7 s | 36.9 s | 19.8 s |
-| 1.7 GB, randomly linked | 25.8 M (20.5 M) | 103.8 s | 38.5 s | 23.9 s |
+| 1.8 GB, orderly | 40.2 M (40.1 M) | 97.7 s | 38.1 s | 19.1 s |
+| 1.7 GB, randomly linked | 25.8 M (20.5 M) | 103.8 s | 38.9 s | 24.3 s |
 
-Peak RSS: the Rust indexer 6.9 GB and 4.6 GB, then the JVM 0.2 GB; the Java `--parse` 8.3 GB and 8.0 GB.
+Memory: the Rust indexer's own at most 3.1 GB and 1.8 GB, besides the pages of the dump it reads (which the kernel
+can drop and read again), then the JVM 0.2 GB; the Java `--parse` 8.4 GB and 7.8 GB of peak RSS. The indexer reports
+both for each phase.
+
+### Larger dumps
+
+The largest this machine can make; too large for the Java `--parse` here (about 200 bytes an object). One run each of
+`--parse --rust`, MAT opening the result:
+
+| Dump | Objects (reachable) | `--parse --rust` | The indexer's own memory, at most |
+|---|---|---|---|
+| 4.4 GB, orderly | 100.6 M (100.1 M) | 53.4 s | 7.0 GB |
+| 4.0 GB, randomly linked | 63.0 M (51.2 M) | 61.0 s | 4.5 GB |
+
+Memory grows with the objects, about 70 bytes each at most (the peak comes while the inbound references are built,
+as both directions of every reference are held). Time grows a bit faster than the objects in the randomly linked heap
+(2.4 times the objects, 2.7 times the time: the depth-first search and the dominator tree wait on memory more as the
+heap grows) and more in the orderly one (2.5 times, 3.5 times), where the dump (4.4 GB) and the indexer no longer fit
+in this machine's memory together: the dump is read from disk again, and the files written wait for the disk.
+
+So for a 60 GB dump of about a billion objects, expect some 70 GB of the indexer's own memory, and the time of these
+runs scaled up, more if the dump does not stay in the page cache; to be measured.
 
 In every run the 11 files compared (the 10 above and `i2sv2.index`) were the same as the Java `--parse`'s, whose files
 match MAT's. Dumps compared: the repository's sample dump (JDK 8, 15 thousand objects), the two above, a dump of the
@@ -82,8 +106,7 @@ sequential graph algorithms, the depth-first search and the dominator tree, take
 languages, because waiting on memory limits them, not the instructions. In a randomly linked heap they take most of
 the time: about 12 of the 24 s.
 
-What a 60 GB dump would show is still open: these dumps fit in memory twice over, and the sequential phases may weigh
-more when the heap is large.
+What a 60 GB dump shows is still open: see [Larger dumps](#larger-dumps).
 
 ## MAT rules it reproduces
 

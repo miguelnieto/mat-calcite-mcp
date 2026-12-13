@@ -19,29 +19,42 @@ fn bit(bits: &[u64], i: usize) -> bool {
     bits[i / 64] & (1 << (i % 64)) != 0
 }
 
-/// The reachable objects, renumbered from 0 in address order, as MAT's index files hold them.
+/// The reachable objects, renumbered from 0 in address order, as MAT's index files hold them: what is needed to the
+/// end. What is needed only for a while is apart ([`Graph`], [`Dfs`], [`Located`]), to be freed when done with.
 pub struct Reachable {
     pub n: usize,
     /// Old (pre-cleaning) id to new id, NONE if unreachable.
     pub new_id: Vec<u32>,
-    pub addrs: Vec<u64>,
     pub class_of: Vec<u32>,
     pub size: Vec<i32>,
     pub is_array: Vec<u64>,
-    pub position: Vec<u64>,
-    pub offsets: Vec<u64>,
-    pub targets: Vec<u32>,
-    pub is_root: Vec<u64>,
-    /// Depth-first preorder from the GC roots: number of each object (from 1; 0 is the virtual root), the object of
-    /// each number, and the number of each one's tree parent.
-    pub pre: Vec<u32>,
+    /// The object of each depth-first preorder number (from 1; 0 is the virtual root).
     pub vertex: Vec<u32>,
-    pub parent: Vec<u32>,
     /// The unreachable objects by class (old id): count and shallow size, in the order of MAT's histogram of them;
     /// None when every object is reachable.
     pub unreachable: Option<Vec<(u32, u32, i64)>>,
     /// See [`Objects::huge`]
     pub huge: Vec<(u32, i64)>,
+}
+
+/// The outbound references of each object: `targets[offsets[i]..offsets[i + 1]]`, its class first.
+pub struct Graph {
+    pub offsets: Vec<u64>,
+    pub targets: Vec<u32>,
+}
+
+/// The depth-first search from the GC roots, for the dominators: each object's preorder number, the number of each
+/// number's tree parent, and the GC roots.
+pub struct Dfs {
+    pub pre: Vec<u32>,
+    pub parent: Vec<u32>,
+    pub is_root: Vec<u64>,
+}
+
+/// Each object's address and position in the dump, for two files.
+pub struct Located {
+    pub addrs: Vec<u64>,
+    pub position: Vec<u64>,
 }
 
 /// `GarbageCleaner.PARALLEL_CHUNK_SIZE`
@@ -111,12 +124,15 @@ fn depth_first(n0: usize, roots: &[u32], offsets: &[u64], targets: &[u32]) -> (V
     (pre, vertex, parent)
 }
 
-pub fn clean(addrs: &[u64], o: Objects, root_ids: &[u32], phase: &mut dyn FnMut(&str)) -> Reachable {
+/// Finds the reachable objects and renumbers them, in place: the kept objects only move down, so each array is
+/// compacted where it is, rather than copied, which would need the memory of both.
+pub fn clean(mut addrs: Vec<u64>, o: Objects, root_ids: &[u32], phase: &mut dyn FnMut(&str)) -> (Reachable, Graph, Dfs, Located) {
+    let Objects { mut class_of, mut size, is_array: old_is_array, mut position, mut offsets, mut targets, huge } = o;
     let n0 = addrs.len();
     let mut roots = root_ids.to_vec();
     roots.sort_unstable();
     roots.dedup();
-    let (mut pre, mut vertex, parent) = depth_first(n0, &roots, &o.offsets, &o.targets);
+    let (mut pre, mut vertex, parent) = depth_first(n0, &roots, &offsets, &targets);
     let n = vertex.len() - 1;
     phase(&format!("find the objects reachable from the GC roots ({} of {})", n, n0));
 
@@ -129,13 +145,13 @@ pub fn clean(addrs: &[u64], o: Objects, root_ids: &[u32], phase: &mut dyn FnMut(
             let mut in_chunk = std::collections::HashSet::new();
             for i in start..end {
                 if pre[i] == NONE {
-                    let c = o.class_of[i];
+                    let c = class_of[i];
                     if in_chunk.insert(c) {
                         keys.push(c);
                     }
                     let t = totals.entry(c).or_insert((0, 0));
                     t.0 += 1;
-                    t.1 += expand_size(o.size[i]);
+                    t.1 += expand_size(size[i]);
                 }
             }
             chunk_keys.push(keys);
@@ -154,38 +170,43 @@ pub fn clean(addrs: &[u64], o: Objects, root_ids: &[u32], phase: &mut dyn FnMut(
             j += 1;
         }
     }
-    let keep: Vec<u32> = (0..n0 as u32).filter(|&i| pre[i as usize] != NONE).collect();
-    let new_addrs: Vec<u64> = keep.par_iter().map(|&i| addrs[i as usize]).collect();
-    let class_of: Vec<u32> = keep.par_iter().map(|&i| new_id[o.class_of[i as usize] as usize]).collect();
-    let size: Vec<i32> = keep.par_iter().map(|&i| o.size[i as usize]).collect();
-    let position: Vec<u64> = keep.par_iter().map(|&i| o.position[i as usize]).collect();
+    // The references of reachable objects are to reachable objects; those of the others are dropped below
+    targets.par_iter_mut().with_min_len(1 << 16).for_each(|t| *t = new_id[*t as usize]);
     let mut is_array = vec![0u64; n.div_ceil(64)];
-    for (k, &i) in keep.iter().enumerate() {
-        if bit(&o.is_array, i as usize) {
-            is_array[k / 64] |= 1 << (k % 64);
-        }
-    }
-    let mut offsets = vec![0u64; n + 1];
-    for (k, &i) in keep.iter().enumerate() {
-        offsets[k + 1] = offsets[k] + (o.offsets[i as usize + 1] - o.offsets[i as usize]);
-    }
-    let mut targets = vec![0u32; offsets[n] as usize];
-    {
-        let shared = SharedMut(targets.as_mut_ptr());
-        keep.par_iter().enumerate().with_min_len(4096).for_each(|(k, &i)| {
-            let shared = &shared;
-            let (from, to) = (o.offsets[i as usize] as usize, o.offsets[i as usize + 1] as usize);
-            for (x, &t) in o.targets[from..to].iter().enumerate() {
-                // SAFETY: each new object writes its own range
-                unsafe { *shared.0.add(offsets[k] as usize + x) = new_id[t as usize] };
+    let (mut k, mut written, mut start) = (0usize, 0u64, 0u64);
+    for i in 0..n0 {
+        // offsets[i + 1] is still the old one: what is written so far ends at k <= i
+        let end = offsets[i + 1];
+        if pre[i] != NONE {
+            if written != start {
+                targets.copy_within(start as usize..end as usize, written as usize);
             }
-        });
+            written += end - start;
+            addrs[k] = addrs[i];
+            class_of[k] = new_id[class_of[i] as usize];
+            size[k] = size[i];
+            position[k] = position[i];
+            pre[k] = pre[i];
+            if bit(&old_is_array, i) {
+                is_array[k / 64] |= 1 << (k % 64);
+            }
+            k += 1;
+            offsets[k] = written;
+        }
+        start = end;
     }
-    let mut new_pre = vec![0u32; n];
-    for (k, &i) in keep.iter().enumerate() {
-        new_pre[k] = pre[i as usize];
+    drop(old_is_array);
+    fn shrink<T>(v: &mut Vec<T>, len: usize) {
+        v.truncate(len);
+        v.shrink_to_fit();
     }
-    pre = new_pre;
+    shrink(&mut addrs, n);
+    shrink(&mut class_of, n);
+    shrink(&mut size, n);
+    shrink(&mut position, n);
+    shrink(&mut pre, n);
+    shrink(&mut offsets, n + 1);
+    shrink(&mut targets, written as usize);
     vertex[1..].par_iter_mut().for_each(|v| *v = new_id[*v as usize]);
     let mut is_root = vec![0u64; n.div_ceil(64)];
     for &r in &roots {
@@ -193,7 +214,12 @@ pub fn clean(addrs: &[u64], o: Objects, root_ids: &[u32], phase: &mut dyn FnMut(
         is_root[k / 64] |= 1 << (k % 64);
     }
     phase("renumber the reachable objects");
-    Reachable { n, new_id, addrs: new_addrs, class_of, size, is_array, position, offsets, targets, is_root, pre, vertex, parent, unreachable, huge: o.huge }
+    (
+        Reachable { n, new_id, class_of, size, is_array, vertex, unreachable, huge },
+        Graph { offsets, targets },
+        Dfs { pre, parent, is_root },
+        Located { addrs, position },
+    )
 }
 
 /// Inbound references in `InboundWriter`'s order: for each object, first the objects whose class it is (in id
@@ -204,9 +230,8 @@ pub struct Inbound {
     pub pseudo: Vec<u32>,
 }
 
-pub fn inbound(r: &Reachable) -> Inbound {
-    let n = r.n;
-    let (off, tg) = (&r.offsets, &r.targets);
+pub fn inbound(n: usize, g: &Graph) -> Inbound {
+    let (off, tg) = (&g.offsets, &g.targets);
     let count: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
     (0..n).into_par_iter().with_min_len(1 << 14).for_each(|i| {
         for e in off[i] + 1..off[i + 1] {
@@ -286,23 +311,23 @@ pub fn inbound(r: &Reachable) -> Inbound {
 
 /// Immediate dominators by Semi-NCA, as the Java `Dominators`: a GC root has only the virtual root as predecessor.
 /// Returns the immediate dominator of each preorder number.
-pub fn dominators(r: &Reachable, inb: &Inbound) -> Vec<u32> {
+pub fn dominators(r: &Reachable, dfs: Dfs, inb: &Inbound) -> Vec<u32> {
     let n = r.n + 1;
-    let mut idom = r.parent.clone();
-    let mut ancestor = r.parent.clone();
+    let Dfs { pre, parent: mut idom, is_root } = dfs;
+    let mut ancestor = idom.clone();
     let mut semi: Vec<u32> = (0..n as u32).collect();
     let mut label: Vec<u32> = (0..n as u32).collect();
     let mut path: Vec<u32> = Vec::with_capacity(64);
     for w in (1..n).rev() {
         let id = r.vertex[w] as usize;
-        if bit(&r.is_root, id) {
+        if bit(&is_root, id) {
             semi[w] = 0;
             continue;
         }
         let linked = (w + 1) as u32;
         let mut best = idom[w];
         for e in inb.offsets[id]..inb.offsets[id + 1] {
-            let v = r.pre[inb.refs[e as usize] as usize];
+            let v = pre[inb.refs[e as usize] as usize];
             let mut x = v;
             if ancestor[x as usize] >= linked {
                 path.clear();
@@ -328,6 +353,8 @@ pub fn dominators(r: &Reachable, inb: &Inbound) -> Vec<u32> {
     }
     drop(ancestor);
     drop(label);
+    drop(pre);
+    drop(is_root);
     for w in 1..n {
         let mut d = idom[w];
         while d > semi[w] {
@@ -344,7 +371,8 @@ pub struct DomTree {
     pub dom_in: Vec<i32>,
     pub retained: Vec<i64>,
     pub out_body: Vec<i32>,
-    pub out_header: Vec<u64>,
+    /// Where each list starts in `out_body`: below 2^32, as there are fewer than 2^31 objects.
+    pub out_header: Vec<u32>,
 }
 
 pub fn dom_tree(r: &Reachable, idom: &[u32], phase: &mut dyn FnMut(&str)) -> DomTree {
@@ -354,19 +382,22 @@ pub fn dom_tree(r: &Reachable, idom: &[u32], phase: &mut dyn FnMut(&str)) -> Dom
     for w in (1..=n).rev() {
         ts[idom[w] as usize] += ts[w];
     }
-    // MAT numbers the dominator tree's nodes as object id + 2; 1 is the virtual root
-    let dom_in: Vec<i32> = (0..n)
-        .into_par_iter()
-        .map(|id| {
-            let d = idom[r.pre[id] as usize];
-            if d == 0 {
-                1
-            } else {
-                r.vertex[d as usize] as i32 + 2
+    // MAT numbers the dominator tree's nodes as object id + 2; 1 is the virtual root. By object, from the preorder.
+    let mut dom_in = vec![0i32; n];
+    let mut retained = vec![0i64; n];
+    {
+        let (dom_s, ret_s) = (SharedMut(dom_in.as_mut_ptr()), SharedMut(retained.as_mut_ptr()));
+        (1..n + 1).into_par_iter().with_min_len(1 << 14).for_each(|w| {
+            let (dom_s, ret_s) = (&dom_s, &ret_s);
+            let d = idom[w];
+            let id = r.vertex[w] as usize;
+            // SAFETY: vertex is a permutation, so each number writes its own object
+            unsafe {
+                *dom_s.0.add(id) = if d == 0 { 1 } else { r.vertex[d as usize] as i32 + 2 };
+                *ret_s.0.add(id) = ts[w];
             }
-        })
-        .collect();
-    let retained: Vec<i64> = (0..n).into_par_iter().map(|id| ts[r.pre[id] as usize]).collect();
+        });
+    }
     drop(ts);
     phase("retained sizes");
 
@@ -378,40 +409,39 @@ pub fn dom_tree(r: &Reachable, idom: &[u32], phase: &mut dyn FnMut(&str)) -> Dom
     sort_int(&mut dom, &mut ids, 2, n);
     phase("sort the dominator tree");
 
-    // group of key k (1..=n+1): children of node k, at ids[start[k]..start[k + 1]]
-    let mut start = vec![2usize; n + 3];
+    // List j holds the children of node j + 1 (the virtual root, then the objects), which are the keys j + 1 of the
+    // sorted dom, at ids[2 + out_header[j] - j..]: each list before it takes its length and a slot for that length
+    let body_len = (n + 1) + n;
+    assert!(body_len <= u32::MAX as usize, "MAT's ids are below 2^31");
+    let mut out_header = vec![0u32; n + 1];
     {
-        let mut q = 2;
-        for key in 1..=n + 1 {
-            start[key] = q;
-            while q < n + 2 && dom[q] == key as i32 {
+        let (mut q, mut h) = (2usize, 0u32);
+        for (j, header) in out_header.iter_mut().enumerate() {
+            *header = h;
+            let a = q;
+            while q < n + 2 && dom[q] == (j + 1) as i32 {
                 q += 1;
             }
+            h += 1 + (q - a) as u32;
         }
-        start[n + 2] = q;
     }
     drop(dom);
-    let mut out_header = vec![0u64; n + 1];
-    for j in 0..=n {
-        let key = j + 1;
-        out_header[j] = if j == 0 { 0 } else { out_header[j - 1] + 1 + (start[key] - start[key - 1]) as u64 };
-    }
-    let body_len = (n + 1) + n;
     let mut out_body = vec![0i32; body_len];
     {
         let shared = SharedMut(out_body.as_mut_ptr());
         let ids = &ids;
         let retained = &retained;
+        let out_header = &out_header;
         (0..n + 1).into_par_iter().with_min_len(1024).for_each(|j| {
             let shared = &shared;
-            let key = j + 1;
-            let (a, b) = (start[key], start[key + 1]);
-            let mut children: Vec<i32> = ids[a..b].to_vec();
+            let at = out_header[j] as usize;
+            let next = if j == n { body_len } else { out_header[j + 1] as usize };
+            let a = 2 + at - j;
+            let mut children: Vec<i32> = ids[a..a + (next - at - 1)].to_vec();
             if children.len() > 1 {
                 let mut totals: Vec<i64> = children.iter().map(|&c| retained[c as usize]).collect();
                 sort_desc(&mut totals, &mut children);
             }
-            let at = out_header[j] as usize;
             // SAFETY: each group writes its own range
             unsafe {
                 *shared.0.add(at) = children.len() as i32;

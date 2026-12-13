@@ -81,14 +81,57 @@ fn group(roots: &[Root]) -> Vec<(u64, Vec<Root>)> {
 }
 
 /// The old (MAT's first pass) and new (after removing the unreachable objects) id of an address, -1 for none.
-fn ids(addr: u64, lookup: &Lookup, r: &Reachable) -> (i32, i32) {
+/// The first-pass ids of the addresses the model file names (GC roots, their threads and contexts, superclasses and
+/// class loaders), taken while every object's address is at hand, so that those can be freed early.
+pub struct OldIds(HashMap<u64, u32>);
+
+impl OldIds {
+    pub fn new(m: &Model) -> Self {
+        let lookup = Lookup::new(&m.addrs);
+        let mut map = HashMap::new();
+        let mut add = |a: u64| {
+            if let Some(id) = lookup.get(a) {
+                map.insert(a, id);
+            }
+        };
+        for root in m.roots.iter().chain(m.thread_locals.values().flatten()) {
+            add(root.addr);
+            add(root.context);
+        }
+        for &t in &m.thread_order {
+            add(t);
+        }
+        for c in &m.classes {
+            add(c.dump.super_addr);
+            add(c.loader);
+        }
+        OldIds(map)
+    }
+
+    fn get(&self, addr: u64) -> Option<u32> {
+        self.0.get(&addr).copied()
+    }
+}
+
+/// Where each class's instances start among the inbound references and how many there are (MAT's cache entry of
+/// the class), by class id: kept from [`Inbound`] so that it can be freed early.
+pub fn class_keys(m: &Model, r: &Reachable, inb: &Inbound) -> HashMap<u32, (u64, u32)> {
+    m.classes
+        .iter()
+        .map(|c| r.new_id[c.id as usize])
+        .filter(|&id| id != u32::MAX)
+        .map(|id| (id, (inb.offsets[id as usize], inb.pseudo[id as usize])))
+        .collect()
+}
+
+fn ids(addr: u64, lookup: &OldIds, r: &Reachable) -> (i32, i32) {
     match lookup.get(addr) {
         None => (-1, -1),
         Some(old) => (old as i32, if r.new_id[old as usize] == u32::MAX { -1 } else { r.new_id[old as usize] as i32 }),
     }
 }
 
-fn write_roots(w: &mut W, roots: &[Root], lookup: &Lookup, r: &Reachable) -> io::Result<()> {
+fn write_roots(w: &mut W, roots: &[Root], lookup: &OldIds, r: &Reachable) -> io::Result<()> {
     let grouped = group(roots);
     w.int(grouped.len() as i32)?;
     for (addr, roots) in &grouped {
@@ -106,8 +149,16 @@ fn write_roots(w: &mut W, roots: &[Root], lookup: &Lookup, r: &Reachable) -> io:
     Ok(())
 }
 
-pub fn write(path: &Path, dump: &Dump, m: &Model, r: &Reachable, inb: &Inbound, class_retained: &HashMap<u32, i64>) -> io::Result<()> {
-    let lookup = Lookup::new(&m.addrs);
+#[allow(clippy::too_many_arguments)]
+pub fn write(
+    path: &Path,
+    dump: &Dump,
+    m: &Model,
+    lookup: &OldIds,
+    r: &Reachable,
+    class_keys: &HashMap<u32, (u64, u32)>,
+    class_retained: &HashMap<u32, i64>,
+) -> io::Result<()> {
     let new_of = |addr: u64| -> i32 { lookup.get(addr).map_or(-1, |old| r.new_id[old as usize] as i32) };
     let mut w = W(BufWriter::with_capacity(1 << 20, File::create(path)?));
     w.b(b"MATRSMODEL")?;
@@ -169,8 +220,9 @@ pub fn write(path: &Path, dump: &Dump, m: &Model, r: &Reachable, inb: &Inbound, 
         }
         w.int(count as i32)?;
         w.long(total)?;
-        w.long(inb.offsets[id as usize] as i64)?;
-        w.int(inb.pseudo[id as usize] as i32)?;
+        let (inbound_offset, pseudo) = class_keys[&id];
+        w.long(inbound_offset as i64)?;
+        w.int(pseudo as i32)?;
         w.long(class_retained[&id])?;
         w.int(c.dump.statics.len() as i32)?;
         for s in &c.dump.statics {
@@ -207,14 +259,14 @@ pub fn write(path: &Path, dump: &Dump, m: &Model, r: &Reachable, inb: &Inbound, 
         }
     }
 
-    write_roots(&mut w, &m.roots, &lookup, r)?;
+    write_roots(&mut w, &m.roots, lookup, r)?;
     w.int(m.thread_order.len() as i32)?;
     for &thread in &m.thread_order {
-        let (old, new) = ids(thread, &lookup, r);
+        let (old, new) = ids(thread, lookup, r);
         w.long(thread as i64)?;
         w.int(old)?;
         w.int(new)?;
-        write_roots(&mut w, &m.thread_locals[&thread], &lookup, r)?;
+        write_roots(&mut w, &m.thread_locals[&thread], lookup, r)?;
     }
 
     let words: Vec<u64> = r

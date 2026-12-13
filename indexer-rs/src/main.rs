@@ -7,6 +7,9 @@ mod model;
 mod parse;
 
 use fail::{Fail, Res};
+use analysis::Located;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -23,11 +26,24 @@ idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
 
 Exit status: 0 done, 1 error, 2 usage, 3 a dump this indexer does not handle but MAT's own parser may.";
 
-fn peak_rss_gb() -> f64 {
+/// A field of /proc/self/status in GB (Linux; 0 elsewhere).
+fn status_gb(field: &str) -> f64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse::<f64>().ok())
+        .and_then(|s| s.lines().find(|l| l.starts_with(field))?.split_whitespace().nth(1)?.parse::<f64>().ok())
         .map_or(0.0, |kb| kb / 1024.0 / 1024.0)
+}
+
+/// The most memory of the program's own (not the dump's pages, which the kernel can drop and read again) seen since
+/// the last phase, in KB: sampled, as Linux keeps no such peak.
+static PEAK_ANON_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sample_anon() {
+    std::thread::spawn(|| loop {
+        let kb = (status_gb("RssAnon:") * 1024.0 * 1024.0) as u64;
+        PEAK_ANON_KB.fetch_max(kb, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
 }
 
 /// MAT's prefix for a dump's index files: the path without the extension, and a dot.
@@ -88,9 +104,19 @@ fn main() {
 fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
     let start = Instant::now();
     let mut last = start;
+    sample_anon();
     let mut phase = |name: &str| {
         let now = Instant::now();
-        println!("{:8.1}s  {name}  (peak RSS {:.1} GB)", (now - last).as_secs_f64(), peak_rss_gb());
+        let anon = status_gb("RssAnon:");
+        let peak = PEAK_ANON_KB.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1024.0 / 1024.0;
+        println!(
+            "{:8.1}s  {name}  (memory {:.1} GB, at most {:.1} GB; dump pages {:.1} GB; peak RSS {:.1} GB)",
+            (now - last).as_secs_f64(),
+            anon,
+            peak.max(anon),
+            status_gb("RssFile:"),
+            status_gb("VmHWM:")
+        );
         last = now;
     };
     let file = File::open(path)?;
@@ -100,7 +126,7 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
     let dump = parse::open(&data)?;
     phase("read the record headers");
 
-    let model = parse::model(&dump, &mut phase)?;
+    let mut model = parse::model(&dump, &mut phase)?;
     let objects = parse::objects(&dump, &model, &data, &mut phase)?;
     let root_ids: Vec<u32> = {
         let lookup = parse::Lookup::new(&model.addrs);
@@ -109,15 +135,23 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
         ids.dedup();
         ids
     };
+    let old_ids = with_model.then(|| model::OldIds::new(&model));
     let n0 = model.addrs.len();
-    let r = analysis::clean(&model.addrs, objects, &root_ids, &mut phase);
+    // Memory is what limits the size of a dump this handles, so each array goes as soon as it is done with
+    let addrs = std::mem::take(&mut model.addrs);
+    let (r, graph, dfs, located) = analysis::clean(addrs, objects, &root_ids, &mut phase);
     let n = r.n as u64;
     let file = |suffix: &str| PathBuf::from(format!("{prefix}{suffix}"));
+    let (r, model, dump, file) = (&r, &model, &dump, &file);
 
     std::thread::scope(|s| -> Res<()> {
         // Files that need nothing more, while the inbound references and dominators are computed
-        let early = s.spawn(|| -> std::io::Result<()> {
-            matindex::write_long_index(&file("idx.index"), n, |i| r.addrs[i as usize] as i64)?;
+        let early = s.spawn(move || -> std::io::Result<()> {
+            let Located { addrs, position } = located;
+            matindex::write_long_index(&file("idx.index"), n, |i| addrs[i as usize] as i64)?;
+            drop(addrs);
+            matindex::write_long_index(&file("o2hprof.index"), n, |i| position[i as usize] as i64)?;
+            drop(position);
             matindex::write_int_index(&file("o2c.index"), n, |i| r.class_of[i as usize] as i32)?;
             matindex::write_int_index(&file("a2s.index"), n, |i| {
                 let i = i as usize;
@@ -127,40 +161,48 @@ fn run(path: &Path, prefix: &str, with_model: bool) -> Res<()> {
                     0
                 }
             })?;
-            matindex::write_long_index(&file("o2hprof.index"), n, |i| r.position[i as usize] as i64)?;
-            matindex::write_sorted_1n(&file("outbound.index"), &r.offsets, |e| r.targets[e as usize] as i32)?;
-            if let Some(threads) = parse::threads_file(&dump, &model) {
+            if let Some(threads) = parse::threads_file(dump, model) {
                 std::fs::write(file("threads"), threads)?;
             }
             Ok(())
         });
-        let inb = analysis::inbound(&r);
+        let graph = Arc::new(graph);
+        let outbound = {
+            let g = Arc::clone(&graph);
+            s.spawn(move || matindex::write_sorted_1n(&file("outbound.index"), &g.offsets, |e| g.targets[e as usize] as i32))
+        };
+        let inb = Arc::new(analysis::inbound(r.n, &graph));
         phase("inbound references");
-        let class_retained = std::thread::scope(|s2| -> Res<Option<std::collections::HashMap<u32, i64>>> {
-            let late = s2.spawn(|| matindex::write_sorted_1n(&file("inbound.index"), &inb.offsets, |e| inb.refs[e as usize] as i32));
-            let idom = analysis::dominators(&r, &inb);
-            phase("dominator tree");
-            let t = analysis::dom_tree(&r, &idom, &mut phase);
-            matindex::write_int_index(&file("domIn.index"), n, |i| t.dom_in[i as usize])?;
-            matindex::write_array_1n(&file("domOut.index"), t.out_body.len() as u64, |p| t.out_body[p as usize], n + 1, |j| t.out_header[j as usize])?;
-            // what is left needs memory of its own: free what is written
-            let retained = t.retained;
-            let class_retained: Option<std::collections::HashMap<u32, i64>> = with_model.then(|| {
-                let mut classes: Vec<u32> = model.classes.iter().map(|c| r.new_id[c.id as usize]).filter(|&c| c != u32::MAX).collect();
-                classes.sort_unstable();
-                let jlc = r.new_id[model.classes[model.java_lang_class].id as usize];
-                let sizes = analysis::class_retained(&r, &idom, &retained, &classes, jlc);
-                phase("retained size of each class's instances");
-                classes.into_iter().zip(sizes).collect()
-            });
-            drop(idom);
-            matindex::write_long_index(&file("o2ret.index"), n, |i| retained[i as usize])?;
-            late.join().unwrap()?;
-            Ok(class_retained)
-        })?;
-        if let Some(class_retained) = class_retained {
-            model::write(&file("rsmodel"), &dump, &model, &r, &inb, &class_retained)?;
+        outbound.join().unwrap()?;
+        drop(graph);
+
+        let late = {
+            let inb = Arc::clone(&inb);
+            s.spawn(move || matindex::write_sorted_1n(&file("inbound.index"), &inb.offsets, |e| inb.refs[e as usize] as i32))
+        };
+        let idom = analysis::dominators(r, dfs, &inb);
+        phase("dominator tree");
+        let class_keys = with_model.then(|| model::class_keys(model, r, &inb));
+        late.join().unwrap()?;
+        drop(inb);
+
+        let analysis::DomTree { dom_in, retained, out_body, out_header } = analysis::dom_tree(r, &idom, &mut phase);
+        matindex::write_int_index(&file("domIn.index"), n, |i| dom_in[i as usize])?;
+        drop(dom_in);
+        matindex::write_array_1n(&file("domOut.index"), out_body.len() as u64, |p| out_body[p as usize], n + 1, |j| out_header[j as usize] as u64)?;
+        drop(out_body);
+        drop(out_header);
+        matindex::write_long_index(&file("o2ret.index"), n, |i| retained[i as usize])?;
+        if let (Some(old_ids), Some(class_keys)) = (&old_ids, &class_keys) {
+            let mut classes: Vec<u32> = model.classes.iter().map(|c| r.new_id[c.id as usize]).filter(|&c| c != u32::MAX).collect();
+            classes.sort_unstable();
+            let jlc = r.new_id[model.classes[model.java_lang_class].id as usize];
+            let sizes = analysis::class_retained(r, &idom, &retained, &classes, jlc);
+            phase("retained size of each class's instances");
+            let class_retained: HashMap<u32, i64> = classes.into_iter().zip(sizes).collect();
+            model::write(&file("rsmodel"), dump, model, old_ids, r, class_keys, &class_retained)?;
         }
+        drop(idom);
         early.join().unwrap()?;
         Ok(())
     })?;
