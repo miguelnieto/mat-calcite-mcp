@@ -1,6 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
+
+From the command line, without an MCP client: `--parse` indexes a dump two to three times faster than MAT's first
+open, and `--query` runs SQL queries. Experimental: a Rust indexer, five to six times faster than MAT with less
+memory, which also writes a heap report for an assistant to read.
+
+### Security
+
+- The container image is built on Java 17.0.21.1, which fixes CVE-2026-114938 ("Java4Shell", remote code execution
+  through the Base64 intrinsics on x86-64 CPUs with AVX-512 VBMI); the 0.2.0 image predates the fix. The image now
+  also installs Ubuntu's security updates published since its base image was built. With the jar, run Java 17.0.21.1,
+  21.0.13.1, 25.0.5.1 or later.
 
 ### New
 
@@ -14,7 +25,8 @@
   the command line, without an MCP client: one query, or every `.sql` file of a folder, to standard output as one
   Markdown document or to one Markdown or CSV file per query. See
   [Run SQL queries from the command line](README.md#run-sql-queries-from-the-command-line).
-- Experimental: `--parse --rust <hprof-indexer>` indexes with a separate program in Rust (`indexer-rs/`, built with
+- Experimental: `--parse --rust <hprof-indexer>` (in the container image: `/opt/mat-calcite-mcp/hprof-indexer`, for
+  amd64 and arm64) indexes with a separate program in Rust (`indexer-rs/`, built with
   cargo), which writes the same files as MAT five to six times faster than MAT's first open, with about 70 to 80
   bytes per object; `--report` adds `dump.report.md`, MAT's leak suspects and system overview, with duplicate strings
   and duplicate classes (and with `--identical-objects`, objects of a class with the same field values), as one
