@@ -496,14 +496,14 @@ final class AnalysisTools {
    * Text that a spreadsheet would run as a formula (=, +, -, @, or a leading tab or carriage return) gets a leading
    * apostrophe, so opening the CSV cannot run anything taken from the heap. Numbers are written as they are.
    */
-  private static String inert(String text) {
+  static String inert(String text) {
     if (!text.isEmpty() && "=+-@\t\r".indexOf(text.charAt(0)) >= 0) {
       return "'" + text;
     }
     return text;
   }
 
-  private static String csv(String text) {
+  static String csv(String text) {
     if (text.indexOf(',') < 0 && text.indexOf('"') < 0 && text.indexOf('\n') < 0 && text.indexOf('\r') < 0) {
       return text;
     }

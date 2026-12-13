@@ -723,7 +723,7 @@ public class McpServer implements AutoCloseable {
 
   // ---------------------------------------------------------------- formatting
 
-  private static String cell(Object value) {
+  static String cell(Object value) {
     String text;
     if (value instanceof HeapReference) {
       // MAT's display name: class @ address, plus e.g. the text of a String

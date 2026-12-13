@@ -10,6 +10,10 @@
   from them at once. The command prints each phase with its time and memory, refuses to replace existing index files without `--force`,
   leaves no files behind when it fails, and hands gzipped dumps, multi-dump files and non-default parser preferences
   to MAT's own parser, saying so. See [Index a large dump from the command line](README.md#index-a-large-dump-from-the-command-line).
+- `java -jar mat-calcite-mcp.jar --query <dump.hprof> (<query.sql> | <folder> | -e <sql>)` runs SQL queries from
+  the command line, without an MCP client: one query, or every `.sql` file of a folder, to standard output as one
+  Markdown document or to one Markdown or CSV file per query. See
+  [Run SQL queries from the command line](README.md#run-sql-queries-from-the-command-line).
 
 ## [0.2.0] - 2026-11-07
 

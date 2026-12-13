@@ -85,6 +85,20 @@ With Docker, run the image with the same argument:
 
     docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx150g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse /dumps/dump.hprof
 
+### Run SQL queries from the command line
+
+`--query` runs SQL queries (the dialect of `sql_query`) against a dump without the MCP server: one query, given with
+`-e` or in a `.sql` file, or every `.sql` file of a folder, in name order. The results go to standard output as one
+Markdown document, a section per query, or with `--out` to one file per query, Markdown or CSV:
+
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof -e "select count(*) from java.lang.String"
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/
+    java -jar mat-calcite-mcp-<version>.jar --query /path/to/dump.hprof queries/ --out results/ --format csv
+
+A failing query is reported and the others still run (the exit code is then 1). Markdown shows the first 1000 rows of
+each query (`--max-rows` changes it); CSV has them all. A dump without index files is indexed by MAT first, which is
+slow on a large dump, so index it once with `--parse`. `--query --help` lists the options.
+
 ### Run it locked down
 
 A heap dump can hold passwords, tokens and personal data, and the server needs nothing from the outside world: it

@@ -2,6 +2,7 @@ package io.github.miguelnieto.matcalcitemcp;
 
 import com.github.vlsi.mat.calcite.mcp.McpServerApplication;
 
+import com.github.vlsi.mat.calcite.mcp.QueryCommand;
 import io.github.miguelnieto.matcalcitemcp.parse.ParseCommand;
 
 import org.eclipse.core.runtime.content.IContentTypeManager;
@@ -27,7 +28,9 @@ public class McpActivator implements BundleActivator {
     String[] args = launcherArguments(context);
     // Not on the framework's start thread, which must return; the server runs until stdin closes
     Thread thread = ParseCommand.isParse(args)
-        ? new Thread(() -> parse(context, args), "mat-calcite-mcp parse")
+        ? new Thread(() -> command(context, () -> ParseCommand.run(args, System.out, System.err)), "mat-calcite-mcp parse")
+        : QueryCommand.isQuery(args)
+        ? new Thread(() -> command(context, () -> QueryCommand.run(args, System.out, System.err)), "mat-calcite-mcp query")
         : new Thread(() -> run(context), "MCP stdio");
     thread.start();
   }
@@ -62,11 +65,12 @@ public class McpActivator implements BundleActivator {
     }
   }
 
-  private void parse(BundleContext context, String[] args) {
+  /** A command line command (--parse, --query): runs it, then exits with its code. */
+  private void command(BundleContext context, java.util.function.IntSupplier command) {
     int exitCode;
     try {
       waitForPlatform(context);
-      exitCode = ParseCommand.run(args, System.out, System.err);
+      exitCode = command.getAsInt();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       exitCode = 1;
