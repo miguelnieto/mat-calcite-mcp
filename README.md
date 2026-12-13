@@ -260,6 +260,21 @@ log lines, possibly written to steer an assistant. So:
 This writes `server/build/distributions/executable/mat-calcite-mcp.jar` and runs the tests inside Equinox with MAT.
 Any JDK 17 or newer builds it; the bytecode is Java 17.
 
+The Rust indexer (`indexer-rs/`, experimental) is a separate build, with a Rust toolchain (`cargo`):
+
+    cargo build --release --manifest-path indexer-rs/Cargo.toml
+    cargo test --release --manifest-path indexer-rs/Cargo.toml
+
+This writes `indexer-rs/target/release/hprof-indexer`, for `--parse --rust`. Build it before `./gradlew check` and the
+tests run the `--rust` path too: they compare its index files with MAT's, byte for byte, and its heap report with
+MAT's queries. Without it those tests are skipped; `-Drust.indexer=<path>` points them to another build. With a
+checkout of Eclipse MAT next to this one (`../mat`), or `-Dmat.test.dumps=<folder>`, they also run both parsers on
+the HPROF dumps of MAT's own tests.
+
+The Docker image builds the indexer itself, for amd64 and arm64, from `indexer-rs/`; build the jar first:
+
+    ./gradlew :server:export && docker build -t mat-calcite-mcp .
+
 ### How it's put together
 
 - **MAT and the Eclipse runtime** aren't on Maven Central. Gradle reads their p2 update sites as Ivy repositories:
