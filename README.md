@@ -175,10 +175,20 @@ The same, per object:
 - **The Rust indexer's memory is all returned when it ends**, before the Java side writes the master index, and before
   any query: `--query` and the server open the index files and never run it. A large `-Xmx` does no harm with `--rust`:
   the JVM takes memory only as it needs it.
-- **Too little memory:** the Java `--parse` says the heap is too small. The Rust indexer is stopped by the system
-  (exit status 137 on Linux, killed for memory), and the command reports it; nothing is left behind.
-- **Docker:** `--memory` covers everything in the container, the JVM and the Rust program together. `--pids-limit`
-  counts threads as well, and the Rust indexer starts one per core.
+- **Too little memory:** the Java `--parse` says the heap is too small. The Rust indexer checks first: once it has
+  counted the objects (seconds on a large dump), before the work that needs the memory, it compares about 80 bytes
+  per object with the memory available (a container's limit included). If that is short, it stops and says how much
+  is missing, and whether the system's swap would make up the rest; no index file is written.
+- **`--low-memory` (with `--rust`): pay in time instead.** The Rust indexer then goes on when the memory is short, as
+  long as the free swap makes up the rest, and the system pages its arrays out and back in as it needs to. Slower, the
+  more so the more comes from swap and the slower the disk: on the 1.7 GB randomly linked dump, held to 1 GB of
+  memory (it needs 1.8 GB), 29 s instead of 19 s, with swap mostly in compressed memory (zram); expect more from a
+  swap file on a disk. The index files are the same. Without enough swap it says how much to add (a swap file needs
+  root: `fallocate -l 64G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`, or as your
+  system does it). `--no-memory-check` skips the check altogether.
+- **Docker:** `--memory` covers everything in the container, the JVM and the Rust program together. With
+  `--low-memory`, give the container swap too, if the host has some: `--memory 8g --memory-swap 40g` lets it use 32 GB
+  of swap. `--pids-limit` counts threads as well, and the Rust indexer starts one per core.
 
 ### Run SQL queries from the command line
 

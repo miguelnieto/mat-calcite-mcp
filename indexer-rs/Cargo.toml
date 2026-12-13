@@ -8,6 +8,9 @@ publish = false
 memmap2 = "0.9"
 rayon = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 codegen-units = 1
 lto = true

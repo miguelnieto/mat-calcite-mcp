@@ -148,6 +148,59 @@ public class ParseCommandTests {
     compareWithMat(sampleDump(), "--rust", rustIndexer());
   }
 
+  /** With --low-memory, when the memory is enough, the Rust indexer writes the same files. */
+  @Test
+  public void sampleDumpGetsTheIndexesMatBuildsWithTheRustIndexerInLowMemory() throws Exception {
+    compareWithMatIn("low-memory/", sampleDump(), "--rust", rustIndexer(), "--low-memory");
+  }
+
+  /** Runs the Rust indexer itself, with the memory and swap a test makes it see; returns its exit status and output. */
+  private static Run indexer(File dump, String memory, String swap, String... options) throws Exception {
+    List<String> command = new ArrayList<>(List.of(rustIndexer(), dump.getPath()));
+    command.addAll(List.of(options));
+    ProcessBuilder pb = new ProcessBuilder(command).redirectErrorStream(true);
+    pb.environment().put("HPROF_INDEXER_TEST_MEMORY", memory);
+    pb.environment().put("HPROF_INDEXER_TEST_SWAP", swap);
+    Process process = pb.start();
+    Run run = new Run();
+    run.out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    run.err = "";
+    run.exit = process.waitFor();
+    System.out.println(run.out);
+    return run;
+  }
+
+  /**
+   * When the memory is short, the Rust indexer stops once it has counted the objects, with exit status 4 and what to
+   * do, and writes no index file; --low-memory lets it go on when the swap makes up the rest, --no-memory-check
+   * whatever the memory. --low-memory and --no-memory-check are options of the Rust indexer only.
+   */
+  @Test
+  public void rustIndexerSaysWhatMemoryIsMissing() throws Exception {
+    File dump = copy(sampleDump(), "short");
+    String plenty = Long.toString(1L << 40);
+
+    Run run = indexer(dump, "1", plenty);
+    Assert.assertEquals(run.out, 4, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("--low-memory lets it use the system's swap"));
+    Assert.assertEquals(List.of(dump.getName()), new ArrayList<>(files(dump.getParentFile()).keySet()));
+
+    run = indexer(dump, "1", "1", "--low-memory");
+    Assert.assertEquals(run.out, 4, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("short: add swap"));
+
+    run = indexer(dump, "1", plenty, "--low-memory");
+    Assert.assertEquals(run.out, 0, run.exit);
+    Assert.assertTrue(run.out, run.out.contains("low memory: about "));
+
+    run = indexer(dump, "1", "1", "--no-memory-check");
+    Assert.assertEquals(run.out, 0, run.exit);
+
+    Run usage = parse("--low-memory", dump.getPath());
+    Assert.assertEquals(usage.err, 2, usage.exit);
+    Assert.assertTrue(usage.err, usage.err.contains("--low-memory needs --rust"));
+  }
+
   /**
    * The report of --report has MAT's leak suspects (find_leaks as the Leak Suspects report runs it, at 10% of the
    * heap) and biggest objects (top_consumers, over 1%), with the retained sizes of MAT's snapshot.

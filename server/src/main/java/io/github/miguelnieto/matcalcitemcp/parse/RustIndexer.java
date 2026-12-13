@@ -44,6 +44,8 @@ import org.eclipse.mat.snapshot.model.ObjectReference;
 final class RustIndexer {
   /** The indexer's exit status for a dump it does not handle and MAT's parser may. */
   private static final int UNSUPPORTED = 3;
+  /** The indexer's exit status when the memory or disk is not enough, found before the work that needs it. */
+  private static final int NO_ROOM = 4;
   private static final int MODEL_VERSION = 1;
 
   /** The indexer does not handle this dump; the Java parser should. */
@@ -58,10 +60,14 @@ final class RustIndexer {
   private RustIndexer() {
   }
 
+  /** How the Rust indexer checks the memory: with --low-memory it may use swap, with --no-memory-check not at all. */
+  record Memory(boolean low, boolean check) {
+  }
+
   static FastParser.Result run(File indexer, File dump, String prefix, Progress progress, boolean report,
-      boolean identical) throws IOException, SnapshotException, Unsupported {
+      boolean identical, Memory memory) throws IOException, SnapshotException, Unsupported {
     try (Progress.Phase p = progress.phase("Rust indexer: read the dump, write the index files but the master index")) {
-      runIndexer(indexer, dump, prefix, progress, report, identical);
+      runIndexer(indexer, dump, prefix, progress, report, identical, memory);
     }
     Path modelFile = Path.of(prefix + "rsmodel");
     Model model;
@@ -83,13 +89,19 @@ final class RustIndexer {
   }
 
   private static void runIndexer(File indexer, File dump, String prefix, Progress progress, boolean report,
-      boolean identical) throws IOException, Unsupported {
+      boolean identical, Memory memory) throws IOException, Unsupported {
     List<String> command = new ArrayList<>(List.of(indexer.getPath(), dump.getPath(), "--out", prefix, "--model"));
     if (report) {
       command.add("--report");
     }
     if (identical) {
       command.add("--identical-objects");
+    }
+    if (memory.low()) {
+      command.add("--low-memory");
+    }
+    if (!memory.check()) {
+      command.add("--no-memory-check");
     }
     Process process;
     try {
@@ -118,6 +130,10 @@ final class RustIndexer {
     String message = errors.join().strip();
     if (status == UNSUPPORTED) {
       throw new Unsupported(message.replaceFirst("^unsupported: ", ""));
+    }
+    if (status == NO_ROOM) {
+      // what to do is in the message: --low-memory and --no-memory-check are --parse's options too
+      throw new IOException(message.replaceFirst("^not enough room: ", ""));
     }
     if (status != 0) {
       throw new IOException("the Rust indexer failed (exit status " + status + "): " + message);

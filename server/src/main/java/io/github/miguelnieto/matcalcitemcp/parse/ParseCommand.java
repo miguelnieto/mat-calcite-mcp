@@ -39,8 +39,8 @@ public final class ParseCommand {
   public static final String OPTION = "--parse";
 
   private static final String USAGE = String.join(System.lineSeparator(),
-      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust [<hprof-indexer>] [--report [--identical-objects]]]",
-      "       <heap dump>...",
+      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust [<hprof-indexer>] [--report [--identical-objects]]",
+      "       [--low-memory] [--no-memory-check]] <heap dump>...",
       "",
       "Builds the index files Eclipse MAT needs for each heap dump (HPROF), next to the dump, so that the MCP",
       "server opens the dump without parsing it.",
@@ -52,6 +52,10 @@ public final class ParseCommand {
       "  --report  (experimental, with --rust) also write <dump>.report.md: what MAT's System Overview and Leak",
       "            Suspects reports tell, with duplicate strings and classes, as one Markdown file",
       "  --identical-objects  (with --report) also find the instances of a class with the same field values",
+      "  --low-memory  (with --rust) index even when the memory is short of what the Rust indexer needs (about 80",
+      "            bytes per object), as long as the system's free swap makes up the rest: slower. Without it, the",
+      "            indexer stops once it has counted the objects, before the work, and says what is missing",
+      "  --no-memory-check  (with --rust) do not check the memory and swap first",
       "",
       "Give the JVM enough heap for the dump, up to 150 bytes per object (-Xmx).");
 
@@ -94,6 +98,8 @@ public final class ParseCommand {
     boolean rustWanted = false;
     boolean report = false;
     boolean identical = false;
+    boolean lowMemory = false;
+    boolean memoryCheck = true;
     List<File> dumps = new ArrayList<>();
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
@@ -112,6 +118,10 @@ public final class ParseCommand {
         report = true;
       } else if ("--identical-objects".equals(a)) {
         identical = true;
+      } else if ("--low-memory".equals(a)) {
+        lowMemory = true;
+      } else if ("--no-memory-check".equals(a)) {
+        memoryCheck = false;
       } else if ("--help".equals(a) || "-h".equals(a)) {
         out.println(USAGE);
         return 0;
@@ -135,6 +145,12 @@ public final class ParseCommand {
       err.println("--report needs --rust: the report is written by the Rust indexer");
       return 2;
     }
+    if ((lowMemory || !memoryCheck) && !rustWanted) {
+      err.println((lowMemory ? "--low-memory" : "--no-memory-check") + " needs --rust: the Java parser needs its"
+          + " heap (-Xmx)");
+      return 2;
+    }
+    RustIndexer.Memory memory = new RustIndexer.Memory(lowMemory, memoryCheck);
     if (rustWanted && rust == null) {
       try {
         BundledIndexer.Found found = BundledIndexer.find();
@@ -148,7 +164,7 @@ public final class ParseCommand {
     int exit = 0;
     for (File dump : dumps) {
       try {
-        parse(dump, force, rust, report, identical);
+        parse(dump, force, rust, report, identical, memory);
       } catch (Failure e) {
         err.println("error: " + dump + ": " + e.getMessage());
         exit = 1;
@@ -206,7 +222,8 @@ public final class ParseCommand {
     return result;
   }
 
-  private void parse(File dump, boolean force, File rust, boolean report, boolean identical) throws Exception {
+  private void parse(File dump, boolean force, File rust, boolean report, boolean identical,
+      RustIndexer.Memory memory) throws Exception {
     if (!dump.isFile()) {
       throw new Failure("no such file");
     }
@@ -236,7 +253,7 @@ public final class ParseCommand {
           try {
             inWorkDirectory(dump, prefix, progress, force,
                 workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress, report,
-                    identical));
+                    identical, memory));
             return;
           } catch (RustIndexer.Unsupported e) {
             out.println("Using the Java parser, because the Rust indexer does not handle the dump: " + e.getMessage());
