@@ -46,6 +46,11 @@ query finds the biggest map, and `path_to_gc_roots` explains it.
 Prefer aggregates (`count`, `sum(retainedSize(this))`) and `order by` + `limit` over listing many objects.
 `sql_query` returns 100 rows by default (`max_rows`, at most 5000); `export_query` writes every row to a CSV file.
 
+The same SQL runs without the MCP server, from a shell: `java -jar mat-calcite-mcp-<version>.jar --query <dump>`
+with `-e "<sql>"`, a `.sql` file, or a folder whose `.sql` files run in name order, one query each. The results are
+one Markdown document, or with `--out <folder>` a file per query (`--format csv` for CSV). Queries that worked here
+can be saved as such a folder, to run again on every new dump. `--query --help` lists the options.
+
 ## Tables
 
 Each Java class is a table, one row per instance. The name is the class name, in double quotes:
