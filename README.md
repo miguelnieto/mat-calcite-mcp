@@ -56,6 +56,25 @@ a list. A JSON file has no shell, so write your user and group ids in place of `
   the folder is not writable for it, opening a dump fails with `AccessDeniedException ... .lock.index`.
 - **No network:** the server needs none, so `--network none` costs nothing; see [Run it locked down](#run-it-locked-down).
 
+Then, for Claude Code, install the skill that tells the assistant which tool answers which question (see
+[Guides for the assistant](#guides-for-the-assistant)):
+
+    java -jar mat-calcite-mcp-<version>.jar --install-skill
+
+### Commands
+
+Without arguments the jar runs the MCP server. With one of these it runs that command instead, and exits:
+
+| Command | What it does | Details |
+|---|---|---|
+| `--parse <dump>...` | Build a dump's index files from a shell (`--rust` for the faster Rust indexer, `--report` for a heap report) | [Index a large dump](#index-a-large-dump-from-the-command-line) |
+| `--query <dump> (-e <sql> \| <file.sql> \| <folder>)` | Run SQL against a dump without the MCP server | [Run SQL queries](#run-sql-queries-from-the-command-line) |
+| `--install-skill [<skills folder>]` | Install the Claude Code skill of this version (`~/.claude/skills` by default) | [Guides](#guides-for-the-assistant) |
+| `--skill` | Print the skill | [Guides](#guides-for-the-assistant) |
+| `--guide` | Print the long guide: the SQL dialect, the functions, recipes, every tool | [Guides](#guides-for-the-assistant) |
+
+Each takes `--help`. With Docker, give the command after the image name.
+
 ### Index a large dump from the command line
 
 The first open of a dump builds MAT's index files, which takes about an hour for a dump of tens of GB. `--parse`
