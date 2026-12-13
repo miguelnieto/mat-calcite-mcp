@@ -1028,9 +1028,10 @@ fn duplicate_strings(c: &Ctx, out: &mut String) {
         .into_par_iter()
         .filter(|&id| string_classes.contains(&r.class_of[id as usize]))
         .map(|id| {
-            // a string whose characters are not in the dump has no value: MAT groups those together, as null
+            // a string whose characters are not in the dump has no value: MAT groups those together, as null; the
+            // others by MAT's name of them, which is cut after 1024 characters
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            h.string_chars(id).hash(&mut hasher);
+            h.string_chars(id).map(|(k, b)| crate::heap::mat_name(k, b)).hash(&mut hasher);
             (hasher.finish(), id)
         })
         .collect();
@@ -1043,7 +1044,7 @@ fn duplicate_strings(c: &Ctx, out: &mut String) {
         .flat_map_iter(|run| {
             let mut by_value: HashMap<_, Vec<u32>> = HashMap::new();
             for &(_, id) in *run {
-                by_value.entry(h.string_chars(id)).or_default().push(id);
+                by_value.entry(h.string_chars(id).map(|(k, b)| crate::heap::mat_name(k, b))).or_default().push(id);
             }
             by_value.into_values().filter(|ids| ids.len() > 1).map(|ids| {
                 let all: i64 = ids.iter().map(|&id| c.retained(id)).sum();

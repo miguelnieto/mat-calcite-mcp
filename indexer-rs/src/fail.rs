@@ -9,6 +9,8 @@ pub enum Fail {
     Unsupported(String),
     /// A malformed or truncated dump, or an I/O error.
     Bad(String),
+    /// Not enough memory or disk to index the dump, found before the work that needs them.
+    NoRoom(String),
 }
 
 pub type Res<T> = Result<T, Fail>;
@@ -26,6 +28,7 @@ impl fmt::Display for Fail {
         match self {
             Fail::Unsupported(m) => write!(f, "unsupported: {m}"),
             Fail::Bad(m) => write!(f, "error: {m}"),
+            Fail::NoRoom(m) => write!(f, "not enough room: {m}"),
         }
     }
 }

@@ -4,6 +4,7 @@ mod heap;
 mod hprof;
 mod matcol;
 mod huge;
+mod lowmem;
 mod matindex;
 mod model;
 mod report;
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "usage: hprof-indexer <dump.hprof> [--out PREFIX] [--model] [--report [--identical-objects]] [--threads N]
+       [--low-memory] [--no-memory-check]
 
 Writes the index files Eclipse MAT builds when it first opens an HPROF heap dump, except the master .index:
 idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
@@ -35,8 +37,15 @@ idx, o2c, a2s, o2hprof, outbound, inbound, domIn, domOut, o2ret and threads.
   --model    also write PREFIXrsmodel: classes, GC roots and threads, from which the Java side writes the master
              index (see src/model.rs)
   --threads  worker threads (default: all cores)
+  --low-memory
+             index even when the memory available is less than the indexing needs (about 80 bytes per object), as
+             long as the system's free swap makes up the rest: slower, the more so the more comes from swap and the
+             slower its disk. Without it the indexer stops, once it has counted the objects, when the memory is short
+  --no-memory-check
+             index whatever the memory and swap available look like (the system may then stop the indexer partway)
 
-Exit status: 0 done, 1 error, 2 usage, 3 a dump this indexer does not handle but MAT's own parser may.";
+Exit status: 0 done, 1 error, 2 usage, 3 a dump this indexer does not handle but MAT's own parser may, 4 not enough
+memory or disk (found before the work that needs it).";
 
 /// A field of /proc/self/status in GB (Linux; 0 elsewhere).
 fn status_gb(field: &str) -> f64 {
@@ -68,9 +77,16 @@ fn default_prefix(dump: &Path) -> String {
     dump.with_file_name(stem).to_string_lossy().into_owned()
 }
 
+/// How the memory is checked: with swap (--low-memory), or not at all (--no-memory-check).
+struct Room {
+    low_memory: bool,
+    check: bool,
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut path, mut prefix, mut with_model, mut with_report, mut identical) = (None, None, false, false, false);
+    let (mut low_memory, mut check) = (false, true);
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
@@ -90,6 +106,8 @@ fn main() {
             "--model" => with_model = true,
             "--report" => with_report = true,
             "--identical-objects" => identical = true,
+            "--low-memory" => low_memory = true,
+            "--no-memory-check" => check = false,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -110,16 +128,55 @@ fn main() {
         eprintln!("--identical-objects needs --report\n{USAGE}");
         std::process::exit(2);
     }
-    if let Err(e) = run(&path, &prefix, with_model, with_report, identical) {
+    if let Err(e) = run(&path, &prefix, with_model, with_report, identical, Room { low_memory, check }) {
         eprintln!("{e}");
         std::process::exit(match e {
             Fail::Unsupported(_) => 3,
             Fail::Bad(_) => 1,
+            Fail::NoRoom(_) => 4,
         });
     }
 }
 
-fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool, identical: bool) -> Res<()> {
+/// Whether the disk and the memory are enough for `objects` objects: checked once they are counted, before the work
+/// that needs the memory (see [`lowmem`]).
+fn check_room(objects: u64, prefix: &str, room: &Room) -> Res<()> {
+    let dir = match Path::new(prefix).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let index = objects * lowmem::INDEX_BYTES_PER_OBJECT;
+    if let Some(free) = lowmem::free_disk(&dir) {
+        if free < index {
+            return Err(Fail::NoRoom(format!(
+                "the index files of {objects} objects need about {} on the disk of {}, which has {} free",
+                lowmem::gb(index),
+                dir.display(),
+                lowmem::gb(free)
+            )));
+        }
+    }
+    if !room.check {
+        return Ok(());
+    }
+    // what the program holds already counts toward its peak (not under a test's figures, which stand for all of it)
+    let held = if std::env::var_os("HPROF_INDEXER_TEST_MEMORY").is_some() {
+        0
+    } else {
+        (status_gb("RssAnon:") * (1u64 << 30) as f64) as u64
+    };
+    let need = (objects * lowmem::BYTES_PER_OBJECT).saturating_sub(held);
+    match lowmem::decide(objects, need, lowmem::available(), lowmem::swap(), room.low_memory) {
+        lowmem::Verdict::Fits => Ok(()),
+        lowmem::Verdict::Swap(short) => {
+            println!("low memory: about {} is to come from swap, which makes the indexing slower", lowmem::gb(short));
+            Ok(())
+        }
+        lowmem::Verdict::Refuse(why) => Err(Fail::NoRoom(why)),
+    }
+}
+
+fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool, identical: bool, room: Room) -> Res<()> {
     let start = Instant::now();
     let mut last = start;
     sample_anon();
@@ -147,6 +204,7 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool, identical
     phase("read the record headers");
 
     let mut model = parse::model(&dump, &mut phase)?;
+    check_room(model.addrs.len() as u64, prefix, &room)?;
     let objects = parse::objects(&dump, &model, &data, &mut phase)?;
     let root_ids: Vec<u32> = {
         let lookup = parse::Lookup::new(&model.addrs);

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### New
+
+- The Rust indexer checks the memory and disk before the work that needs them: once it has counted the objects, it
+  stops if the memory available (a container's limit included) is short of about 80 bytes per object, or the disk of
+  the index files short of about 60, and says what is missing, instead of being killed by the system partway through.
+- `--parse --rust --low-memory`: when the memory is short but the system's free swap makes up the rest, index anyway,
+  slower. `--no-memory-check` skips the check. The README's Memory section gives the memory to plan per GB of dump.
+
+### Fixed
+
+- The heap report's duplicate strings could differ from MAT's when two strings differ only after their first 1024
+  characters: MAT's `group_by_value` compares strings by its name of them, cut there (and with characters outside
+  printable ASCII written `\uXXXX`), so it counts them as one value. The report now does the same.
+
 ### Security
 
 - Dependabot alerts now cover the Java libraries of the jar too: the Build workflow sends the resolved Gradle

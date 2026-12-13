@@ -81,6 +81,34 @@ pub enum Chars {
     Utf16Le,
 }
 
+/// A string's name as MAT gives it (`PrettyPrinter.objectAsString(string, 1024)`), by which its `group_by_value`
+/// groups strings: the first 1024 characters (UTF-16 units), each outside printable ASCII written `\uXXXX`, then
+/// "..." if there are more. So two strings that differ only after 1024 characters have the same value for MAT.
+pub fn mat_name(chars: Chars, bytes: &[u8]) -> String {
+    const LIMIT: usize = 1024;
+    let units: Box<dyn Iterator<Item = u16>> = match chars {
+        Chars::Latin1 => Box::new(bytes.iter().map(|&b| b as u16)),
+        Chars::Utf16Be => Box::new(bytes.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]]))),
+        Chars::Utf16Le => Box::new(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]))),
+    };
+    let count = match chars {
+        Chars::Latin1 => bytes.len(),
+        _ => bytes.len() / 2,
+    };
+    let mut s = String::with_capacity(count.min(LIMIT));
+    for u in units.take(LIMIT) {
+        if (32..127).contains(&u) {
+            s.push(u as u8 as char);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("\\u{u:04x}"));
+        }
+    }
+    if count > LIMIT {
+        s.push_str("...");
+    }
+    s
+}
+
 /// Stored characters as text: at most `max` characters, then "...".
 pub fn decode(chars: Chars, bytes: &[u8], max: usize) -> String {
     let units = |big: bool| {
@@ -392,5 +420,25 @@ impl<'a> Heap<'a> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mat_names_strings_as_its_group_by_value_does() {
+        assert_eq!(mat_name(Chars::Latin1, b"abc"), "abc");
+        // outside printable ASCII: \uXXXX, per UTF-16 unit
+        assert_eq!(mat_name(Chars::Latin1, &[b'a', 0xe9, b'\n']), "a\\u00e9\\u000a");
+        assert_eq!(mat_name(Chars::Utf16Be, &[0, b'x', 0x20, 0xac]), "x\\u20ac");
+        assert_eq!(mat_name(Chars::Utf16Le, &[b'x', 0, 0xac, 0x20]), "x\\u20ac");
+        // cut after 1024 characters: strings that differ after them have the same name
+        let a: Vec<u8> = std::iter::repeat_n(b'a', 1024).chain(*b"one").collect();
+        let b: Vec<u8> = std::iter::repeat_n(b'a', 1024).chain(*b"two").collect();
+        assert_eq!(mat_name(Chars::Latin1, &a), mat_name(Chars::Latin1, &b));
+        assert!(mat_name(Chars::Latin1, &a).ends_with("a..."));
+        assert_ne!(mat_name(Chars::Latin1, &a[..1024]), mat_name(Chars::Latin1, &a));
     }
 }

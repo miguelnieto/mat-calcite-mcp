@@ -22,10 +22,22 @@ Java `--parse`.
 On its own:
 
     ./target/release/hprof-indexer /path/to/dump.hprof [--out PREFIX] [--model] [--report] [--threads N]
+        [--low-memory] [--no-memory-check]
 
 The files go next to the dump, with MAT's names, unless `--out` gives another prefix. It prints each phase with its
 time and memory. Exit status: 0 done, 1 error, 2 usage. Status 3 means a dump this program does not handle but MAT's
-own parser may handle.
+own parser may handle. Status 4: not enough memory or disk, found before the work that needs them.
+
+Memory and disk (`src/lowmem.rs`): once the first pass has counted the objects, it checks that the disk of the index
+files has about 60 bytes per object free, and that the memory available (`MemAvailable`, and what the control groups'
+limits leave, counting the dump's pages as free) covers about 80 bytes per object. If not, it stops with what is
+missing. `--low-memory` lets it go on when the free swap makes up the rest: slower, but it finishes, with the same
+files (1.7 GB randomly linked dump held to 1 GB by a cgroup: 29 s instead of 19 s, with zram swap). A mode with the
+large arrays in mapped files of their own was tried and dropped: the system writes such pages back early (here past
+256 MB of dirty pages), and the arrays, changed at random, were written many times over (25 GB in a phase that holds
+2 GB, over ten minutes instead of seconds); swap writes a page only when the memory is needed. `--no-memory-check`
+skips the check. For tests, `HPROF_INDEXER_TEST_MEMORY` and `HPROF_INDEXER_TEST_SWAP` (bytes) stand for what the
+system says.
 
 On Linux it asks for huge pages for its large arrays (see `src/huge.rs`), which makes its random reads faster;
 `HPROF_INDEXER_HUGE_PAGES=0` turns that off.

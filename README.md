@@ -143,6 +143,21 @@ Measurements, design and the MAT rules it reproduces: [indexer-rs/README.md](ind
 Indexing a dump and querying it are separate steps, in separate processes: what one takes is free again before the
 next starts. Size the machine for the larger of the two.
 
+**Rule of thumb, by the dump's size on disk** (from the measured one object per 40 to 65 bytes of dump, below):
+
+| Step | Memory per GB of dump | For a 10 GB dump | For a 60 GB dump |
+|---|---|---|---|
+| `--parse --rust` | 1.1 to 2 GB, for the Rust program; then `-Xmx4g` for the JVM | 11 to 20 GB | 65 to 120 GB |
+| `--parse` (Java only) | 1.5 to 3.75 GB of heap (`-Xmx`) | 15 to 38 GB | 90 to 225 GB |
+| the server's first open, without index files (MAT's parse) | about 1 GB of heap | about 10 GB | about 60 GB |
+| querying an indexed dump: the server, `--query` | less than indexing; depends on the queries (`-Xmx4g` to start, more for queries over many objects) | | |
+
+Take the high end for dumps of many small objects, or of objects with many references. Memory beyond that, up to the
+dump's size again, makes indexing faster (see *The dump itself* below). These come from dumps of up to 2 GB; the
+60 GB column is still to be confirmed on a real dump.
+
+The same, per object:
+
 | Step | Who needs the memory | How much |
 |---|---|---|
 | `--parse` | the JVM's heap (`-Xmx`) | 100 to 150 bytes per object |
@@ -160,10 +175,20 @@ next starts. Size the machine for the larger of the two.
 - **The Rust indexer's memory is all returned when it ends**, before the Java side writes the master index, and before
   any query: `--query` and the server open the index files and never run it. A large `-Xmx` does no harm with `--rust`:
   the JVM takes memory only as it needs it.
-- **Too little memory:** the Java `--parse` says the heap is too small. The Rust indexer is stopped by the system
-  (exit status 137 on Linux, killed for memory), and the command reports it; nothing is left behind.
-- **Docker:** `--memory` covers everything in the container, the JVM and the Rust program together. `--pids-limit`
-  counts threads as well, and the Rust indexer starts one per core.
+- **Too little memory:** the Java `--parse` says the heap is too small. The Rust indexer checks first: once it has
+  counted the objects (seconds on a large dump), before the work that needs the memory, it compares about 80 bytes
+  per object with the memory available (a container's limit included). If that is short, it stops and says how much
+  is missing, and whether the system's swap would make up the rest; no index file is written.
+- **`--low-memory` (with `--rust`): pay in time instead.** The Rust indexer then goes on when the memory is short, as
+  long as the free swap makes up the rest, and the system pages its arrays out and back in as it needs to. Slower, the
+  more so the more comes from swap and the slower the disk: on the 1.7 GB randomly linked dump, held to 1 GB of
+  memory (it needs 1.8 GB), 29 s instead of 19 s, with swap mostly in compressed memory (zram); expect more from a
+  swap file on a disk. The index files are the same. Without enough swap it says how much to add (a swap file needs
+  root: `fallocate -l 64G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`, or as your
+  system does it). `--no-memory-check` skips the check altogether.
+- **Docker:** `--memory` covers everything in the container, the JVM and the Rust program together. With
+  `--low-memory`, give the container swap too, if the host has some: `--memory 8g --memory-swap 40g` lets it use 32 GB
+  of swap. `--pids-limit` counts threads as well, and the Rust indexer starts one per core.
 
 ### Run SQL queries from the command line
 
