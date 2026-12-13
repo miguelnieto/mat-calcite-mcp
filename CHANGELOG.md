@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-13
+
+For machines short of memory, the Rust indexer now says up front what is missing, and `--low-memory` indexes anyway
+using swap. The jar carries the Claude Code skill and the long guide of its version.
 
 ### New
 
@@ -12,8 +15,7 @@
 - The jar carries the Claude Code skill and the long guide (`docs/querying.md`) of its version, with that version
   in their commands: `--install-skill [<skills folder>]` writes the skill to `~/.claude/skills/mat-heap-analysis/`
   (or the folder given), `--skill` prints it, and `--guide` prints the guide, which the skill has the assistant
-  run for the details. The skill now
-  gives ready-to-run commands to index a large dump (`--parse --rust --report`, `--low-memory`), says to read
+  run for the details. The skill now gives ready-to-run commands to index a large dump (`--parse --rust --report`, `--low-memory`), says to read
   `<dump>.report.md` first, and shows `--query` with a folder of `.sql` files.
 
 ### Fixed
