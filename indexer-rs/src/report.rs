@@ -40,11 +40,6 @@ const MAX_PATH_STEPS: usize = 30;
 /// `FindLeaksQuery.group_suspects_accumulation_ratio`: the common path of a class suspect goes on while more than
 /// this share of the instances is reached through it.
 const GROUP_RATIO: f64 = 0.8;
-/// The paths of at most this many instances of a class suspect (the biggest) are searched,
-const GROUP_PATHS: usize = 1000;
-/// visiting at most this many objects in all, and this many for one instance.
-const GROUP_VISITS: usize = 50_000_000;
-const INSTANCE_VISITS: usize = 2_000_000;
 const PROPERTY_CHARS: usize = 500;
 /// MAT's Component Report lists a string value held at least this many times.
 const DUPLICATE_MIN: usize = 10;
@@ -548,18 +543,8 @@ fn suspects(c: &Ctx, out: &mut String) {
     groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     for (class, instances, retained) in groups {
         let common = c.i.paths.map(|p| {
-            let mut found = Vec::new();
-            let (mut searched, mut visits) = (0, 0);
-            for &x in instances.iter().take(GROUP_PATHS) {
-                if visits > GROUP_VISITS {
-                    break;
-                }
-                let (path, visited) = p.shortest_ids(x, INSTANCE_VISITS);
-                visits += visited;
-                searched += 1;
-                found.extend(path);
-            }
-            common_path(c, &found, searched)
+            let found: Vec<Vec<u32>> = p.from_roots(c.i.r.n, &instances).into_iter().flatten().collect();
+            common_path(c, &found, instances.len())
         });
         list.push(Suspect::Group { class, instances, retained, common });
     }
@@ -685,8 +670,9 @@ fn shortest_path(c: &Ctx, p: &Paths, target: u32, what: &str, out: &mut String) 
 fn common_path_text(c: &Ctx, common: &CommonPath, out: &mut String) {
     let _ = writeln!(
         out,
-        "Common path: the shortest paths from GC roots of the {} biggest instances ({} found, not through weak, soft or \
-         phantom references), followed from the root while more than {:.0}% of them go the same way (MAT's rule):\n",
+        "Common path: the shortest paths from GC roots of the {} instances ({} found, not through weak, soft or \
+         phantom references, as MAT finds them), followed from the root while more than {:.0}% of them go the same way \
+         (MAT's rule):\n",
         thousands(common.searched as u64),
         thousands(common.found as u64),
         GROUP_RATIO * 100.0

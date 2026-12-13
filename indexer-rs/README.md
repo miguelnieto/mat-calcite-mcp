@@ -164,9 +164,11 @@ file, so the positions need no memory; strings are JDK 8 `char[]` or JDK 9+ `byt
 
 Paths from GC roots (`src/paths.rs`) are MAT's breadth-first search backwards over the inbound references, read back
 from `inbound.index`, skipping a referrer that holds the object only through `Reference.referent` or
-`Finalizer.unfinalized`. For a class suspect, the paths of its 1,000 biggest instances are searched (50 M objects
-visited at most in all); MAT searches all of them, so on a big group the counts are of that sample, and when several
-paths are equally short the one chosen may differ from MAT's.
+`Finalizer.unfinalized`. For a class suspect, the paths of all its instances come from one breadth-first search
+forward from the GC roots over `outbound.index`, as MAT's `MultiplePathsFromGCRootsComputerImpl` does it (each level
+in id order, the first referrer to reach an object being its parent), so among equally short paths each instance gets
+the one MAT gives it, and the common path and accumulation point are MAT's. That search visits at most the whole
+reachable heap: 3–5 s on the bench dumps when the instances are the last objects reached.
 
 It takes 1.5 s on orderly40m (5.0 M strings) and 1.1 s on random28m (1.7 M strings), of which the duplicate strings
 are 0.6 and 0.4 s; `--identical-objects` adds 1.1 and 0.5 s; plus 2–3.6 s for the classes' retained sizes,

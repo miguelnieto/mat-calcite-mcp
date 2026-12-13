@@ -396,13 +396,12 @@ impl SortedListsReader {
         Ok(SortedListsReader { map, body, header })
     }
 
-    /// List `i`, in the order it was written.
-    pub fn list(&self, i: u64) -> Vec<u32> {
+    /// Calls `f` with each value of list `i`, in order, without collecting them.
+    pub fn for_each(&self, i: u64, mut f: impl FnMut(u32)) {
         let at = match self.header.get(&self.map, i) {
-            Some(0) | None => return Vec::new(),
+            Some(0) | None => return,
             Some(p) => p - 1,
         };
-        // it ends where the next list that is not empty starts
         let mut end = self.body.n;
         let mut j = i + 1;
         while let Some(p) = self.header.get(&self.map, j) {
@@ -412,7 +411,18 @@ impl SortedListsReader {
             }
             j += 1;
         }
-        (at..end).filter_map(|k| self.body.get(&self.map, k).map(|v| v as u32)).collect()
+        for k in at..end {
+            if let Some(v) = self.body.get(&self.map, k) {
+                f(v as u32);
+            }
+        }
+    }
+
+    /// List `i`, in the order it was written.
+    pub fn list(&self, i: u64) -> Vec<u32> {
+        let mut v = Vec::new();
+        self.for_each(i, |x| v.push(x));
+        v
     }
 }
 

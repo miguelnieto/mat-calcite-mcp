@@ -254,7 +254,13 @@ fn run(path: &Path, prefix: &str, with_model: bool, with_report: bool, identical
                         .iter()
                         .filter_map(|(t, list)| Some((id_of(*t)?, list.iter().filter_map(|l| id_of(l.addr)).collect())))
                         .collect();
-                    Some(paths::Paths::new(h, inbound, roots, locals))
+                    match matindex::SortedListsReader::open(&file("outbound.index")) {
+                        Ok(outbound) => Some(paths::Paths::new(h, inbound, outbound, roots, locals)),
+                        Err(e) => {
+                            eprintln!("the report has no paths from GC roots: {e}");
+                            None
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("the report has no paths from GC roots: {e}");
