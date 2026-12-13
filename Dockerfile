@@ -10,7 +10,7 @@
 #
 # The image has the Rust indexer too (experimental), for --parse --rust:
 #   docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps ghcr.io/miguelnieto/mat-calcite-mcp \
-#     --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/dump.hprof
+#     --parse --rust --report /dumps/dump.hprof
 
 # The Rust indexer, compiled on the build machine for the image's platform: cross-compiling to arm64 takes a minute,
 # where compiling under emulation would take many. Debian 12's glibc (2.36) is older than the runtime image's.
@@ -43,6 +43,8 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/
 
 COPY server/build/distributions/executable/mat-calcite-mcp.jar /opt/mat-calcite-mcp/mat-calcite-mcp.jar
 COPY --from=indexer /hprof-indexer /opt/mat-calcite-mcp/hprof-indexer
+# --rust without a path runs it: the jar's own copy would have to be written to a folder it can run from
+ENV MAT_RUST_INDEXER=/opt/mat-calcite-mcp/hprof-indexer
 
 # The heap follows the container's memory limit (docker run --memory 8g ...); MAT needs about as much as the
 # dump's size. JAVA_TOOL_OPTIONS can override it, e.g. -e JAVA_TOOL_OPTIONS=-Xmx4g. MAT's preferences and logs go

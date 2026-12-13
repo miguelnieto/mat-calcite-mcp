@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag v<version>, matching Bundle-Version in server/bnd.bnd, to build, test and publish:
-# - a GitHub release with mat-calcite-mcp-<version>.jar and its SHA-256
+# - a GitHub release with mat-calcite-mcp-<version>.jar and its SHA-256; the jar carries the Rust indexer for Linux,
+#   macOS and Windows (x86-64 and arm64, Windows x86-64 only), each built, unit-tested and run on its own platform
 # - the container image ghcr.io/<owner>/mat-calcite-mcp:<version> and :latest, for amd64 and arm64
 on:
   push:
@@ -12,7 +13,11 @@ permissions:
   packages: write  # push the image
 
 jobs:
+  indexers:
+    uses: ./.github/workflows/indexers.yml
+
   release:
+    needs: indexers
     runs-on: ubuntu-latest
     env:
       IMAGE: ghcr.io/${{ github.repository }}
@@ -33,14 +38,39 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: indexer-*
+          path: indexers
+          merge-multiple: true
+      - name: The five indexers, executable (artifacts do not keep permissions)
+        run: |
+          chmod +x indexers/*/hprof-indexer
+          find indexers -type f | sort
+          test "$(find indexers -type f -name 'hprof-indexer*' | wc -l)" -eq 5
+
+      # The jar carries all five; the tests run --rust with the Linux one, given by its path and from the jar
       - name: Build, test inside Equinox and export the runnable jar
-        run: ./gradlew --console=plain check :server:export
+        run: >-
+          ./gradlew --console=plain check :server:export
+          -Pindexers="$PWD/indexers" -Drust.indexer="$PWD/indexers/linux-x86_64/hprof-indexer"
 
       - name: Release files
         run: |
           mkdir dist
           cp server/build/distributions/executable/mat-calcite-mcp.jar "dist/mat-calcite-mcp-$VERSION.jar"
           cd dist && sha256sum "mat-calcite-mcp-$VERSION.jar" > "mat-calcite-mcp-$VERSION.jar.sha256"
+
+      - name: Smoke-test the jar's own Rust indexer (--rust without a path)
+        run: |
+          # the five indexers are in the server bundle, inside the runnable jar
+          unzip -p "dist/mat-calcite-mcp-$VERSION.jar" jar/server.jar > "$RUNNER_TEMP/server.jar"
+          test "$(unzip -l "$RUNNER_TEMP/server.jar" | grep -c ' hprof-indexer/[a-z]*-[a-z0-9_]*/hprof-indexer')" -eq 5
+          mkdir -p smoke-jar && cp server/dumps/mvn1m_jdk18.hprof smoke-jar/
+          XDG_CACHE_HOME="$RUNNER_TEMP/cache" java -jar "dist/mat-calcite-mcp-$VERSION.jar" \
+              --parse --rust --report smoke-jar/mvn1m_jdk18.hprof | tee jar.txt
+          grep -q '(bundled for linux-x86_64)' jar.txt
+          grep -q '^# Heap dump report: mvn1m_jdk18.hprof' smoke-jar/mvn1m_jdk18.report.md
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -101,7 +131,9 @@ jobs:
               --cap-drop ALL --security-opt no-new-privileges \
               --pids-limit 256 --memory 2g \
               --user 12345:12345 -v "$PWD/smoke-rust:/dumps" "$IMAGE:$VERSION" \
-              --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/mvn1m_jdk18.hprof | tee parse.txt
+              --parse --rust --report /dumps/mvn1m_jdk18.hprof | tee parse.txt
+          # MAT_RUST_INDEXER names the image's own indexer
+          grep -q 'Rust indexer: /opt/mat-calcite-mcp/hprof-indexer (MAT_RUST_INDEXER)' parse.txt
           grep -q 'Indexed /dumps/mvn1m_jdk18.hprof in .*: 15,540 objects' parse.txt
           grep -q '^# Heap dump report: mvn1m_jdk18.hprof' smoke-rust/mvn1m_jdk18.report.md
 

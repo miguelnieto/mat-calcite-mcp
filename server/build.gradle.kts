@@ -60,8 +60,46 @@ dependencies {
     ).forEach { add("embedded", it) }
 }
 
+// The platform as the jar names the Rust indexer's folders, as BundledIndexer.platform() does at run time
+val hostPlatform: String = run {
+    val os = System.getProperty("os.name").lowercase()
+    val arch = System.getProperty("os.arch").lowercase()
+    val o = when {
+        os.startsWith("windows") -> "windows"
+        os.startsWith("mac") -> "macos"
+        os.startsWith("linux") -> "linux"
+        else -> os.replace(Regex("[^a-z0-9]"), "")
+    }
+    val a = when (arch) {
+        "amd64", "x86_64" -> "x86_64"
+        "aarch64", "arm64" -> "aarch64"
+        else -> arch
+    }
+    "$o-$a"
+}
+val hostIndexerName = if (hostPlatform.startsWith("windows-")) "hprof-indexer.exe" else "hprof-indexer"
+
+// The Rust indexers the jar carries, as hprof-indexer/<platform>/hprof-indexer[.exe], for --rust without a path:
+// those of -Pindexers=<folder>, laid out the same way (the release builds one per platform), else the one built in
+// indexer-rs/ for this machine, if there is one
+val indexers by tasks.registering(Sync::class) {
+    description = "Gathers the Rust indexers the jar carries"
+    into(layout.buildDirectory.dir("hprof-indexer"))
+    // only -P: findProperty("indexers") would find this task
+    val folder = providers.gradleProperty("indexers").orNull
+    if (folder != null) {
+        from(folder) { include("*/hprof-indexer", "*/hprof-indexer.exe") }
+    } else {
+        from(rootProject.file("indexer-rs/target/release")) {
+            include(hostIndexerName)
+            into(hostPlatform)
+        }
+    }
+}
+
 tasks.jar {
     from(embedded) { into("lib") }
+    from(indexers) { into("hprof-indexer") }
     bundle {
         // bnd.bnd builds Bundle-ClassPath from this list
         properties.put("embedded.jars", provider { embedded.joinToString(",") { "lib/${it.name}" } })
@@ -88,6 +126,7 @@ val testBundle by tasks.registering(Bundle::class) {
     from(sourceSets.main.get().output)
     from(sourceSets.test.get().output)
     from(embedded) { into("lib") }
+    from(indexers) { into("hprof-indexer") }
     bundle {
         bndfile.set(file("test.bnd"))
         classpath(sourceSets.test.get().compileClasspath)
@@ -110,7 +149,7 @@ val testOSGi by tasks.registering(TestOSGi::class) {
     // The experimental Rust indexer (indexer-rs/), for the tests of --rust; -Drust.indexer=<path> for another build.
     // An input, so that the tests run again when it is rebuilt
     val rustIndexer = System.getProperty("rust.indexer")
-        ?: rootProject.file("indexer-rs/target/release/hprof-indexer").absolutePath
+        ?: rootProject.file("indexer-rs/target/release/$hostIndexerName").absolutePath
     properties.put("rust.indexer", rustIndexer)
     inputs.files(rustIndexer).withPropertyName("rustIndexer")
     // The HPROF dumps of MAT's own tests, from a MAT checkout next to this one; -Dmat.test.dumps=<folder> for another

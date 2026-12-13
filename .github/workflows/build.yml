@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         # 17 is the lowest Java the server supports; 21 is current LTS
         java: [17, 21]
     name: ${{ matrix.os }}, Java ${{ matrix.java }}
@@ -25,6 +25,11 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
       - uses: gradle/actions/setup-gradle@v6
+      # The tests then run --rust on each system too, with the path and with the copy the jar carries
+      - name: Test and build the Rust indexer
+        shell: bash
+        working-directory: indexer-rs
+        run: cargo test --release --locked && cargo build --release --locked
       - name: Build, test inside Equinox and export the runnable jar
         run: ./gradlew --console=plain check :server:export
       - uses: actions/upload-artifact@v7

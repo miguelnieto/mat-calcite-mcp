@@ -152,6 +152,50 @@ public class ParseCommandTests {
    * The report of --report has MAT's leak suspects (find_leaks as the Leak Suspects report runs it, at 10% of the
    * heap) and biggest objects (top_consumers, over 1%), with the retained sizes of MAT's snapshot.
    */
+  /** The platform as the jar names the folders of its Rust indexers. */
+  private static String platform() {
+    String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+    String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
+    String o = os.startsWith("windows") ? "windows" : os.startsWith("mac") ? "macos" : "linux";
+    String a = arch.equals("amd64") || arch.equals("x86_64") ? "x86_64" : arch.equals("arm64") ? "aarch64" : arch;
+    return o + "-" + a;
+  }
+
+  @Test
+  public void rustWithoutAPathRunsTheIndexerTheJarCarries() throws Exception {
+    String name = platform().startsWith("windows") ? "hprof-indexer.exe" : "hprof-indexer";
+    Assume.assumeNotNull("the jar carries no Rust indexer for " + platform(),
+        ParseCommand.class.getResource("/hprof-indexer/" + platform() + "/" + name));
+    Assume.assumeTrue("MAT_RUST_INDEXER is set", System.getenv("MAT_RUST_INDEXER") == null);
+    Path cache = directory.resolve("cache");
+    System.setProperty("mat-calcite-mcp.cache", cache.toString());
+    try {
+      File dump = copy(sampleDump(), "bundled");
+      // the dump right after --rust is a dump, not the indexer's path
+      Run run = parse("--rust", dump.getAbsolutePath());
+      Assert.assertEquals(run.out + run.err, 0, run.exit);
+      Assert.assertTrue(run.out, run.out.contains("(bundled for " + platform() + ")"));
+      Assert.assertFalse(run.out, run.out.contains("Java parser"));
+      Path copy;
+      try (Stream<Path> files = Files.list(cache)) {
+        Path folder = files.filter(p -> p.getFileName().toString().startsWith("hprof-indexer-")).findFirst()
+            .orElseThrow();
+        copy = folder.resolve(name);
+      }
+      Assert.assertTrue(run.out, run.out.contains("Rust indexer: " + copy + " (bundled for "));
+      Assert.assertTrue(copy.toString(), Files.isExecutable(copy));
+
+      // a copy that does not hold the jar's program is written again
+      Files.write(copy, new byte[] {1, 2, 3});
+      run = parse("--rust", "--report", "--force", dump.getAbsolutePath());
+      Assert.assertEquals(run.out + run.err, 0, run.exit);
+      Assert.assertTrue(run.out, run.out.contains("Report: "));
+      Assert.assertTrue(Files.size(copy) > 3);
+    } finally {
+      System.clearProperty("mat-calcite-mcp.cache");
+    }
+  }
+
   @Test
   public void rustIndexerWritesAReportWithMatsSuspectsAndBiggestObjects() throws Exception {
     String rust = rustIndexer();
