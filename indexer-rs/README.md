@@ -163,11 +163,13 @@ Field values are read from the dump (`src/heap.rs`), finding each object through
 file, so the positions need no memory; strings are JDK 8 `char[]` or JDK 9+ `byte[]` with a coder.
 
 Paths from GC roots (`src/paths.rs`) are MAT's breadth-first search backwards over the inbound references, read back
-from `inbound.index`, skipping a referrer that holds the object only through `Reference.referent` or
-`Finalizer.unfinalized`. For a class suspect, the paths of all its instances come from one breadth-first search
+from `inbound.index`, skipping a referrer that holds the object only through a field `find_leaks` excludes:
+`Reference.referent`, except in a `Finalizer`, whose `unfinalized` is excluded instead (MAT's excludes are a map by
+class, and the later one replaces the earlier for `Finalizer`, a `Reference`). For a class suspect, the paths of all its instances come from one breadth-first search
 forward from the GC roots over `outbound.index`, as MAT's `MultiplePathsFromGCRootsComputerImpl` does it (each level
 in id order, the first referrer to reach an object being its parent), so among equally short paths each instance gets
-the one MAT gives it, and the common path and accumulation point are MAT's. That search visits at most the whole
+the one MAT gives it; going down the common path, objects with as many paths are taken in the order of MAT's
+`HashMapIntObject`, so the common path and accumulation point are MAT's. That search visits at most the whole
 reachable heap: 3–5 s on the bench dumps when the instances are the last objects reached.
 
 It takes 1.5 s on orderly40m (5.0 M strings) and 1.1 s on random28m (1.7 M strings), of which the duplicate strings
