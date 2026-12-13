@@ -7,7 +7,7 @@
 //! with MAT's approximate retained sizes), so they are the ones MAT's reports give.
 
 use crate::analysis::Reachable;
-use crate::heap::Heap;
+use crate::heap::{decode, Heap};
 use crate::paths::{Paths, Step};
 use crate::matcol::expand_size;
 use crate::parse::{frame_text, Dump, Model};
@@ -46,6 +46,11 @@ const GROUP_PATHS: usize = 1000;
 const GROUP_VISITS: usize = 50_000_000;
 const INSTANCE_VISITS: usize = 2_000_000;
 const PROPERTY_CHARS: usize = 500;
+/// MAT's Component Report lists a string value held at least this many times.
+const DUPLICATE_MIN: usize = 10;
+const DUPLICATE_ROWS: usize = 30;
+const DUPLICATE_CLASS_ROWS: usize = 30;
+const DUPLICATE_LOADERS: usize = 3;
 
 pub struct Input<'a, 'd> {
     pub dump_name: &'a str,
@@ -308,6 +313,8 @@ pub fn write(path: &std::path::Path, i: &Input) -> std::io::Result<()> {
     suspects(&ctx, &mut out);
     top_consumers(&ctx, &mut out);
     histogram(&ctx, &mut out);
+    duplicate_strings(&ctx, &mut out);
+    duplicate_classes(&ctx, &mut out);
     threads(&ctx, &mut out);
     std::fs::write(path, out)
 }
@@ -325,7 +332,8 @@ fn header(c: &Ctx, out: &mut String) {
     let _ = writeln!(out, "# Heap dump report: {}\n", c.i.dump_name);
     let _ = writeln!(
         out,
-        "What Eclipse MAT's System Overview and Leak Suspects reports tell, computed by hprof-indexer with MAT's rules.\n\n\
+        "What Eclipse MAT's System Overview and Leak Suspects reports tell, with its duplicate strings and duplicate \
+         classes, computed by hprof-indexer with MAT's rules.\n\n\
          How to read it:\n\n\
          - *Shallow* size: the object's own memory. *Retained* size: what would be freed if the object were collected, \
          i.e. the objects it alone keeps alive (those it dominates), itself included. Percentages are of the used heap.\n\
@@ -994,6 +1002,133 @@ fn histogram(c: &Ctx, out: &mut String) {
             bytes(*shallow),
             bytes(*ret),
             c.pct(*ret)
+        );
+    }
+    out.push('\n');
+}
+
+/// Strings of equal values, all of them rather than MAT's sample of 100: each string's characters are hashed where
+/// they lie in the dump, in parallel, and strings of an equal hash are then grouped by their characters.
+fn duplicate_strings(c: &Ctx, out: &mut String) {
+    use std::hash::{Hash, Hasher};
+    let Some(h) = c.i.heap else { return };
+    let r = c.i.r;
+    let string_classes: HashSet<u32> =
+        c.class_idx.keys().copied().filter(|&k| c.class_name(k) == "java.lang.String").collect();
+    if string_classes.is_empty() {
+        return;
+    }
+    let mut keyed: Vec<(u64, u32)> = (0..r.n as u32)
+        .into_par_iter()
+        .filter(|&id| string_classes.contains(&r.class_of[id as usize]))
+        .map(|id| {
+            // a string whose characters are not in the dump has no value: MAT groups those together, as null
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            h.string_chars(id).hash(&mut hasher);
+            (hasher.finish(), id)
+        })
+        .collect();
+    let strings = keyed.len();
+    keyed.par_sort_unstable();
+    let runs: Vec<&[(u64, u32)]> = keyed.chunk_by(|a, b| a.0 == b.0).filter(|run| run.len() > 1).collect();
+    // (freed by keeping one, retained by all, copies, the first string)
+    let mut groups: Vec<(i64, i64, usize, u32)> = runs
+        .par_iter()
+        .flat_map_iter(|run| {
+            let mut by_value: HashMap<_, Vec<u32>> = HashMap::new();
+            for &(_, id) in *run {
+                by_value.entry(h.string_chars(id)).or_default().push(id);
+            }
+            by_value.into_values().filter(|ids| ids.len() > 1).map(|ids| {
+                let all: i64 = ids.iter().map(|&id| c.retained(id)).sum();
+                let most = ids.iter().map(|&id| c.retained(id)).max().unwrap_or(0);
+                (all - most, all, ids.len(), *ids.iter().min().unwrap())
+            })
+        })
+        .collect();
+    groups.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
+    let copies: usize = groups.iter().map(|g| g.2).sum();
+    let freed: i64 = groups.iter().map(|g| g.0).sum();
+    let _ = writeln!(out, "## Duplicate strings\n");
+    let _ = writeln!(
+        out,
+        "{} strings; {} of them hold one of {} values that more than one string holds. Keeping one string of each \
+         value would free about {} ({} of the heap): what the other strings retain, with their character arrays \
+         unless strings share them.\n",
+        thousands(strings as u64),
+        thousands(copies as u64),
+        thousands(groups.len() as u64),
+        bytes(freed),
+        c.pct(freed)
+    );
+    let listed: Vec<_> = groups.iter().filter(|g| g.2 >= DUPLICATE_MIN).take(DUPLICATE_ROWS).collect();
+    if listed.is_empty() {
+        let _ = writeln!(out, "No value is held by {DUPLICATE_MIN} strings or more.\n");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "The values held by {DUPLICATE_MIN} strings or more (as MAT's Component Report lists them), by what keeping \
+         one string would free; one of the strings, for the server's tools:\n"
+    );
+    let _ = writeln!(out, "| Value | Strings | Retained by all | Freed by keeping one | One of them |\n|---|---|---|---|---|");
+    for &&(freed, all, n, first) in &listed {
+        let value = match h.string_chars(first) {
+            Some((k, b)) => format!("\"{}\"", cell(&escape_controls(&decode(k, b, NAME_CHARS)).replace('`', "'"))),
+            None => "<null>".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | 0x{:x} |",
+            value,
+            thousands(n as u64),
+            bytes(all),
+            bytes(freed),
+            c.i.addrs[first as usize]
+        );
+    }
+    out.push('\n');
+}
+
+/// MAT's Duplicate Classes: classes of the same name defined by more than one class loader.
+fn duplicate_classes(c: &Ctx, out: &mut String) {
+    let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
+    for &class in c.class_idx.keys() {
+        by_name.entry(c.class_name(class)).or_default().push(class);
+    }
+    let mut rows: Vec<(&str, Vec<u32>)> = by_name.into_iter().filter(|(_, ids)| ids.len() > 1).collect();
+    rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+    let _ = writeln!(out, "## Duplicate classes\n");
+    if rows.is_empty() {
+        let _ = writeln!(out, "No class name is defined by more than one class loader.\n");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{} class names are each defined by more than one class loader (MAT's Duplicate Classes), {} classes in all. \
+         Many copies of an application's classes are the mark of class loaders that are not freed, as when an \
+         application is redeployed.\n",
+        thousands(rows.len() as u64),
+        thousands(rows.iter().map(|r| r.1.len() as u64).sum::<u64>())
+    );
+    let _ = writeln!(out, "| Class | Classes | Instances | Class loaders |\n|---|---|---|---|");
+    for (name, mut ids) in rows.into_iter().take(DUPLICATE_CLASS_ROWS) {
+        ids.sort_unstable();
+        let instances: u64 = ids.iter().map(|k| c.per_class.get(k).map_or(0, |v| v.0)).sum();
+        let mut loaders: Vec<u32> = ids.iter().map(|&k| c.loader_of_class(k)).collect();
+        loaders.sort_unstable();
+        loaders.dedup();
+        let mut shown: Vec<String> = loaders.iter().take(DUPLICATE_LOADERS).map(|&l| c.obj(l)).collect();
+        if loaders.len() > DUPLICATE_LOADERS {
+            shown.push(format!("and {} more", loaders.len() - DUPLICATE_LOADERS));
+        }
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} |",
+            cell(name),
+            ids.len(),
+            thousands(instances),
+            cell(&shown.join(", "))
         );
     }
     out.push('\n');

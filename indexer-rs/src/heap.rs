@@ -72,6 +72,34 @@ pub struct Heap<'a> {
     utf16_big_endian: bool,
 }
 
+/// How a string's characters are stored: JDK 8 `char[]`, or a JDK 9+ `byte[]` of Latin-1 or UTF-16 (in the
+/// platform's byte order).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Chars {
+    Latin1,
+    Utf16Be,
+    Utf16Le,
+}
+
+/// Stored characters as text: at most `max` characters, then "...".
+pub fn decode(chars: Chars, bytes: &[u8], max: usize) -> String {
+    let units = |big: bool| {
+        bytes.chunks_exact(2).map(move |b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) })
+    };
+    let text: Vec<char> = match chars {
+        Chars::Latin1 => bytes.iter().take(max + 1).map(|&b| b as char).collect(),
+        Chars::Utf16Be | Chars::Utf16Le => char::decode_utf16(units(chars == Chars::Utf16Be))
+            .map(|c| c.unwrap_or('\u{fffd}'))
+            .take(max + 1)
+            .collect(),
+    };
+    if text.len() > max {
+        text[..max].iter().collect::<String>() + "..."
+    } else {
+        text.into_iter().collect()
+    }
+}
+
 impl<'a> Heap<'a> {
     pub fn new(data: &'a [u8], dump: &'a Dump, model: &'a Model, r: &'a Reachable, addrs: &'a [u64], o2hprof: LongIndexReader) -> Heap<'a> {
         let id_of = |addr: u64| -> Option<u32> { addrs.binary_search(&addr).ok().map(|k| k as u32) };
@@ -264,8 +292,8 @@ impl<'a> Heap<'a> {
         Some((ty, rec.get(1 + ids + 9..1 + ids + 9 + len * size)?))
     }
 
-    /// The text of a `java.lang.String`, or of a `char[]`; at most `max` characters, then "...".
-    pub fn string(&self, id: u32, max: usize) -> Option<String> {
+    /// The stored characters of a `java.lang.String`, or of a `char[]`, as they are in the dump.
+    pub fn string_chars(&self, id: u32) -> Option<(Chars, &'a [u8])> {
         // before JDK 7u6 a string is the slice offset..offset + count of its char[], which strings may share
         let (value, coder, slice) = if self.class_name(id) == "java.lang.String" {
             let value = self.field_obj(id, "value")?;
@@ -281,27 +309,20 @@ impl<'a> Heap<'a> {
             let (from, to) = (offset.max(0) as usize * 2, (offset.max(0) + count.max(0)) as usize * 2);
             bytes = bytes.get(from..to.min(bytes.len()))?;
         }
-        let text: String = match (ty, coder) {
-            (T_CHAR, _) => char::decode_utf16(bytes.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).take(max + 1))
-                .map(|c| c.unwrap_or('\u{fffd}'))
-                .collect(),
-            (T_BYTE, Some(1)) => char::decode_utf16(
-                bytes
-                    .chunks_exact(2)
-                    .map(|b| if self.utf16_big_endian { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) })
-                    .take(max + 1),
-            )
-            .map(|c| c.unwrap_or('\u{fffd}'))
-            .collect(),
-            (T_BYTE, _) => bytes.iter().take(max + 1).map(|&b| b as char).collect(),
+        let chars = match (ty, coder) {
+            (T_CHAR, _) => Chars::Utf16Be,
+            (T_BYTE, Some(1)) if self.utf16_big_endian => Chars::Utf16Be,
+            (T_BYTE, Some(1)) => Chars::Utf16Le,
+            (T_BYTE, _) => Chars::Latin1,
             _ => return None,
         };
-        let mut chars: Vec<char> = text.chars().collect();
-        if chars.len() > max {
-            chars.truncate(max);
-            return Some(chars.into_iter().collect::<String>() + "...");
-        }
-        Some(chars.into_iter().collect())
+        Some((chars, bytes))
+    }
+
+    /// The text of a `java.lang.String`, or of a `char[]`; at most `max` characters, then "...".
+    pub fn string(&self, id: u32, max: usize) -> Option<String> {
+        let (chars, bytes) = self.string_chars(id)?;
+        Some(decode(chars, bytes, max))
     }
 
     /// The entries of a `java.util.Hashtable`, `HashMap`, `ConcurrentHashMap` or `Properties` (whose entries are in

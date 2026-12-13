@@ -165,7 +165,7 @@ public class ParseCommandTests {
     Assert.assertTrue(run.out, run.out.contains("Report: " + reportFile));
     String report = Files.readString(reportFile);
     for (String section : List.of("## Overview", "## Leak suspects", "## Top consumers", "## Class histogram",
-        "## Threads")) {
+        "## Duplicate strings", "## Duplicate classes", "## Threads")) {
       Assert.assertTrue(section, report.contains("\n" + section + "\n"));
     }
     ISnapshot snapshot = SnapshotFactory.openSnapshot(dump, new HashMap<>(), new VoidProgressListener());
@@ -320,7 +320,7 @@ public class ParseCommandTests {
    */
   private static void assertReportMatchesMat(String report, ISnapshot snapshot) throws Exception {
     for (String section : List.of("## Overview", "## Leak suspects", "## Top consumers", "## Class histogram",
-        "## Threads")) {
+        "## Duplicate strings", "## Duplicate classes", "## Threads")) {
       Assert.assertTrue(section, report.contains("\n" + section + "\n"));
     }
     long heap = snapshot.getSnapshotInfo().getUsedHeapSize();
@@ -358,6 +358,7 @@ public class ParseCommandTests {
           + " |";
       Assert.assertTrue(row + "\n" + report, report.contains(row));
     }
+    assertDuplicatesMatchMat(report, snapshot);
 
     // the accumulation points of MAT's find_leaks
     IResult result = SnapshotQuery.lookup("find_leaks", snapshot).setArgument("threshold_percent", 10)
@@ -383,6 +384,56 @@ public class ParseCommandTests {
         String expected = "- Accumulation point: " + label(snapshot, point.getObjectId()) + ", retaining";
         Assert.assertTrue(expected + "\n" + report, report.contains(expected));
       }
+    }
+  }
+
+  /** The duplicate strings and classes of the report are those of MAT's group_by_value and duplicate_classes. */
+  private static void assertDuplicatesMatchMat(String report, ISnapshot snapshot) throws Exception {
+    org.eclipse.mat.collect.ArrayInt strings = new org.eclipse.mat.collect.ArrayInt();
+    for (IClass c : snapshot.getClassesByName("java.lang.String", false)) {
+      strings.addAll(c.getObjectIds());
+    }
+    IResultTable values = (IResultTable) SnapshotQuery.lookup("group_by_value", snapshot)
+        .setArgument("objects", strings.toArray()).execute(new VoidProgressListener());
+    long duplicated = 0;
+    long copies = 0;
+    List<String> listed = new ArrayList<>();
+    for (int i = 0; i < values.getRowCount(); i++) {
+      Object row = values.getRow(i);
+      long count = ((Number) values.getColumnValue(row, 1)).longValue();
+      if (count > 1) {
+        duplicated++;
+        copies += count;
+      }
+      if (count >= 10) {
+        Object value = values.getColumnValue(row, 0);
+        String text = value == null ? "<null>" : "\"" + reportText(value.toString()).replace("|", "\\|") + "\"";
+        listed.add("| " + text + " | " + String.format(Locale.ROOT, "%,d", count) + " |");
+      }
+    }
+    String header = String.format(Locale.ROOT, "%,d strings; %,d of them hold one of %,d values that more than one",
+        strings.size(), copies, duplicated);
+    Assert.assertTrue(header + "\n" + report, report.contains(header));
+    // the report lists the 30 that would free the most
+    if (listed.size() <= 30) {
+      for (String row : listed) {
+        Assert.assertTrue(row + "\n" + report, report.contains(row));
+      }
+    }
+    if (listed.isEmpty()) {
+      Assert.assertTrue(report, report.contains("No value is held by 10 strings or more."));
+    }
+
+    IResult classes = SnapshotQuery.lookup("duplicate_classes", snapshot).execute(new VoidProgressListener());
+    List<?> names = ((org.eclipse.mat.query.IResultTree) classes).getElements();
+    if (names.isEmpty()) {
+      Assert.assertTrue(report, report.contains("No class name is defined by more than one class loader."));
+    } else {
+      int all = names.stream().mapToInt(n -> ((List<?>) n).size()).sum();
+      String expected = String.format(Locale.ROOT,
+          "%,d class names are each defined by more than one class loader (MAT's Duplicate Classes), %,d classes",
+          names.size(), all);
+      Assert.assertTrue(expected + "\n" + report, report.contains(expected));
     }
   }
 

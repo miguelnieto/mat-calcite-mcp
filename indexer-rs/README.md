@@ -127,8 +127,8 @@ What a 60 GB dump shows is still open: see [Larger dumps](#larger-dumps).
 
 ## Heap report (`--report`)
 
-`--report` (also `--parse --rust <indexer> --report` in the server) writes `<dump>.report.md`: what MAT's System
-Overview and Leak Suspects reports tell, as one Markdown file meant for a language model as much as for a person, with
+`--report` (also `--parse --rust <indexer> --report` in the server) writes `dump.report.md`: what MAT's System
+Overview and Leak Suspects reports tell, with duplicate strings and duplicate classes, as one Markdown file meant for a language model as much as for a person, with
 tables of numbers instead of charts and every object named by class and address, which the MCP server's tools take.
 It is computed from what the indexer has in memory at the end (dominator tree, retained sizes, classes, GC roots,
 stacks), with MAT's rules, so the numbers are MAT's:
@@ -141,6 +141,13 @@ stacks), with MAT's rules, so the numbers are MAT's:
   instances and its accumulation point; for each, what the retained memory is made of by class
 - top consumers (`top_consumers` at 1%): biggest objects, classes, class loaders, packages
 - class histogram by MAT's approximate retained size
+- duplicate strings: every `java.lang.String` grouped by value, as MAT's `group_by_value` groups them (strings with
+  no characters in the dump together, as null), with how many strings hold a value held twice or more, what keeping
+  one string of each value would free (what the others retain), and the 30 values held by 10 strings or more that
+  would free the most. MAT's Component Report samples 100 strings per array class; this takes them all. Each
+  string's characters are hashed where they lie in the dump, in parallel, then strings of an equal hash are grouped by
+  their characters, so a collision cannot merge two values
+- duplicate classes (`duplicate_classes`): class names defined by more than one class loader, with the loaders
 - threads by retained size, with name, state and daemon flag, the stacks of the biggest and the locals of each frame
 - threads, class loaders (their `name` field, JDK 9+) and strings are named wherever they appear
 
@@ -153,9 +160,11 @@ from `inbound.index`, skipping a referrer that holds the object only through `Re
 visited at most in all); MAT searches all of them, so on a big group the counts are of that sample, and when several
 paths are equally short the one chosen may differ from MAT's.
 
-It takes under a second on the 40 M-object dumps (0.9 s orderly40m, 0.7 s random28m; plus 2–3.6 s for the classes'
-retained sizes, which `--model` computes anyway), and does not raise the peak memory. A server test checks its
-suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump; another builds a
+It takes 1.5 s on orderly40m (5.0 M strings) and 1.1 s on random28m (1.7 M strings), of which the duplicate strings
+are 0.6 and 0.4 s; plus 2–3.6 s for the classes' retained sizes, which `--model` computes anyway. It does not raise
+the peak memory: the duplicate strings take 16 bytes per string while they are grouped (2.3 GB at most on orderly40m,
+whose peak is 3.0 GB). MAT's `group_by_value` on the 1.7 M strings of random28m takes 8.7 s, on one thread. A server test checks its
+duplicate strings and classes against MAT's `group_by_value` and `duplicate_classes`, and its suspects, biggest objects, system properties and threads against MAT's snapshot of the sample dump; another builds a
 class suspect in the test JVM and checks every accumulation point against MAT's `find_leaks`.
 
 Compared with MAT 1.16's own reports (`ParseHeapDump.sh <dump> org.eclipse.mat.api:suspects
@@ -163,8 +172,8 @@ org.eclipse.mat.api:overview`, 8 GB heap), run on the same index files so that M
 
 | Dump | MAT: both reports, including reopening the dump | `--report` |
 |---|---|---|
-| orderly40m (40 M objects) | 36 s | 0.9 s |
-| random28m (20.5 M reachable) | 34 s | 0.7 s |
+| orderly40m (40 M objects) | 36 s | 0.9 s (1.5 s with the duplicate strings) |
+| random28m (20.5 M reachable) | 34 s | 0.7 s (1.1 s with the duplicate strings) |
 
 On orderly40m MAT's suspect is the same: the main thread retains 1,219,912,968 bytes, accumulated in a
 `java.lang.Object[]`, with the same objects and sizes by class. MAT's report time grows with the dump (its queries read
