@@ -340,7 +340,7 @@ fn header(c: &Ctx, out: &mut String) {
     let _ = writeln!(
         out,
         "What Eclipse MAT's System Overview and Leak Suspects reports tell, with its duplicate strings and duplicate \
-         classes, and identical objects, computed by hprof-indexer with MAT's rules.\n\n\
+         classes (and identical objects, with --identical-objects), computed by hprof-indexer with MAT's rules.\n\n\
          How to read it:\n\n\
          - *Shallow* size: the object's own memory. *Retained* size: what would be freed if the object were collected, \
          i.e. the objects it alone keeps alive (those it dominates), itself included. Percentages are of the used heap.\n\

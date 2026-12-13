@@ -62,6 +62,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          # the latest base image, with the latest Java patch release
+          pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -89,6 +91,19 @@ jobs:
           grep -q "\"version\":\"$VERSION\." out.jsonl
           grep -q 'objects: 15540' out.jsonl
           grep -q '| 3256 |' out.jsonl
+
+      - name: Smoke-test the image's Rust indexer, locked down the same way
+        run: |
+          mkdir -p smoke-rust && cp server/dumps/mvn1m_jdk18.hprof smoke-rust/ && chmod 777 smoke-rust
+          docker run --rm \
+              --network none \
+              --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+              --cap-drop ALL --security-opt no-new-privileges \
+              --pids-limit 256 --memory 2g \
+              --user 12345:12345 -v "$PWD/smoke-rust:/dumps" "$IMAGE:$VERSION" \
+              --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/mvn1m_jdk18.hprof | tee parse.txt
+          grep -q 'Indexed /dumps/mvn1m_jdk18.hprof in .*: 15,540 objects' parse.txt
+          grep -q '^# Heap dump report: mvn1m_jdk18.hprof' smoke-rust/mvn1m_jdk18.report.md
 
       - name: GitHub release
         env:

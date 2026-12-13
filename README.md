@@ -122,8 +122,15 @@ What it gains, on dumps made for the purpose, on an 8-core machine with 15 GB of
   snapshots.
 - **When it does not apply:** a gzipped dump, a file of several dumps (with `-DMAT_HPROF_DUMP_NR`), and HPROF records
   it does not know go to the Java parser or to MAT's, which the command says; it writes no report then.
-- **Where to get it:** build it with cargo as above; the jar and the Docker image do not include it yet. It is built
+- **Where to get it:** the Docker image has it, at `/opt/mat-calcite-mcp/hprof-indexer` (below); with the jar, build
+  it with cargo as above. It is built
   and tested on Linux x86-64, and compiles for Linux arm64, macOS and Windows, untested there.
+
+With Docker:
+
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v /path/to/dumps:/dumps -e JAVA_TOOL_OPTIONS=-Xmx4g ghcr.io/miguelnieto/mat-calcite-mcp:<version> --parse --rust /opt/mat-calcite-mcp/hprof-indexer --report /dumps/dump.hprof
+
+`--memory`, if you give it, must leave room for the Rust indexer as well as the JVM: see [Memory](#memory).
 
 Measurements, design and the MAT rules it reproduces: [indexer-rs/README.md](indexer-rs/README.md).
 
