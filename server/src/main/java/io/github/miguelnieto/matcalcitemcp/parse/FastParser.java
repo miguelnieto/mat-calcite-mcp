@@ -21,6 +21,7 @@ import java.util.stream.IntStream;
 import org.eclipse.mat.SnapshotException;
 import org.eclipse.mat.collect.ArrayUtils;
 import org.eclipse.mat.collect.BitField;
+import org.eclipse.mat.collect.HashMapIntLong;
 import org.eclipse.mat.collect.HashMapIntObject;
 import org.eclipse.mat.collect.IteratorInt;
 import org.eclipse.mat.collect.IteratorLong;
@@ -402,9 +403,7 @@ final class FastParser {
           rootsPerThread.put(map.get(thread), fix(preliminary.thread2objects2roots.get(thread), map));
         }
       }
-      try (Progress.Phase p = progress.phase("write the master index and class retained sizes")) {
-        writeMasterIndex(info, classesById, roots, rootsPerThread, arrayObjects);
-      }
+      writeMasterIndex(prefix, progress, info, classesById, roots, rootsPerThread, arrayObjects, null);
       result.objects = n;
       result.classes = classesById.size();
       result.gcRoots = roots.size();
@@ -592,7 +591,7 @@ final class FastParser {
    * ({@code ClassImpl.addInstance}), which for a billion objects takes long; there is no public bulk method, so
    * this sets the two fields directly.
    */
-  private static synchronized void addToClass(ClassImpl c, long count, long bytes) {
+  static synchronized void addToClass(ClassImpl c, long count, long bytes) {
     if (count == 0 && bytes == 0) {
       return;
     }
@@ -1017,12 +1016,14 @@ final class FastParser {
 
   /**
    * Writes the master index with MAT's own {@code SnapshotImpl.create}, which also computes the class loader labels
-   * and the snapshot's totals, then lets MAT compute the minimum retained sizes of the classes, as after a parse, and
-   * closes the snapshot, which writes those to the i2sv2 index.
+   * and the snapshot's totals, then the minimum retained size of each class's instances, as after a parse: computed
+   * by MAT, or, given {@code minRetained} by class id, put in MAT's cache in the order MAT would put them. Closing
+   * the snapshot writes those to the i2sv2 index.
    */
-  private void writeMasterIndex(XSnapshotInfo info, HashMapIntObject<ClassImpl> classesById,
+  static void writeMasterIndex(String prefix, Progress progress, XSnapshotInfo info,
+      HashMapIntObject<ClassImpl> classesById,
       HashMapIntObject<XGCRootInfo[]> roots, HashMapIntObject<HashMapIntObject<XGCRootInfo[]>> rootsPerThread,
-      BitField arrayObjects) throws IOException, SnapshotException {
+      BitField arrayObjects, HashMapIntLong minRetained) throws IOException, SnapshotException {
     IndexManager indexManager = new IndexManager();
     indexManager.init(prefix);
     ISnapshot snapshot = null;
@@ -1032,10 +1033,24 @@ final class FastParser {
       Method create = impl.getMethod("create", XSnapshotInfo.class, String.class, IObjectReader.class,
           HashMapIntObject.class, HashMapIntObject.class, HashMapIntObject.class, BitField.class, IndexManager.class,
           org.eclipse.mat.util.IProgressListener.class);
-      snapshot = (ISnapshot) create.invoke(null, info, HPROF_PARSER, new HprofHeapObjectReader(), classesById, roots,
-          rootsPerThread, arrayObjects, indexManager, progress);
-      impl.getMethod("calculateMinRetainedHeapSizeForClasses", org.eclipse.mat.util.IProgressListener.class)
-          .invoke(snapshot, progress);
+      try (Progress.Phase p = progress.phase("write the master index")) {
+        snapshot = (ISnapshot) create.invoke(null, info, HPROF_PARSER, new HprofHeapObjectReader(), classesById,
+            roots, rootsPerThread, arrayObjects, indexManager, progress);
+      }
+      if (minRetained == null) {
+        try (Progress.Phase p = progress.phase("retained size of each class's instances")) {
+          impl.getMethod("calculateMinRetainedHeapSizeForClasses", org.eclipse.mat.util.IProgressListener.class)
+              .invoke(snapshot, progress);
+        }
+      } else {
+        // As calculateMinRetainedHeapSizeForClasses: by class in the order of the class cache, negated for "at least"
+        Object cache = impl.getMethod("getRetainedSizeCache").invoke(snapshot);
+        Method put = cache.getClass().getMethod("put", int.class, long.class);
+        for (Iterator<ClassImpl> it = classesById.values(); it.hasNext();) {
+          int id = it.next().getObjectId();
+          put.invoke(cache, id, -minRetained.get(id));
+        }
+      }
     } catch (InvocationTargetException e) {
       Throwable cause = e.getCause();
       if (snapshot == null) {

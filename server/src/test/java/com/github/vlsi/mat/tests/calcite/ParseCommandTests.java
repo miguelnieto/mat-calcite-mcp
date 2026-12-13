@@ -14,6 +14,7 @@ import org.eclipse.mat.snapshot.model.IThreadStack;
 import org.eclipse.mat.util.VoidProgressListener;
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -49,7 +50,8 @@ import javax.management.ObjectName;
 public class ParseCommandTests {
   /** The index files besides the master index, which holds file paths, and the class retained size cache. */
   private static final String[] SAME_BYTES = {"idx.index", "o2c.index", "a2s.index", "o2hprof.index",
-      "outbound.index", "inbound.index", "domIn.index", "domOut.index", "o2ret.index", "threads"};
+      "outbound.index", "inbound.index", "domIn.index", "domOut.index", "o2ret.index", "threads",
+      "i2sv2.index"};
 
   private Path directory;
 
@@ -124,11 +126,36 @@ public class ParseCommandTests {
   }
 
   /**
+   * The Rust indexer of {@code indexer-rs}, from the system property {@code rust.indexer}; the tests that use it are
+   * skipped when it is not built ({@code cargo build --release} in {@code indexer-rs}).
+   */
+  private static String rustIndexer() {
+    String path = System.getProperty("rust.indexer", "");
+    Assume.assumeTrue("the Rust indexer is not built: " + path, !path.isEmpty() && new File(path).canExecute());
+    return path;
+  }
+
+  @Test
+  public void sampleDumpGetsTheIndexesMatBuildsWithTheRustIndexer() throws Exception {
+    compareWithMat(sampleDump(), "--rust", rustIndexer());
+  }
+
+  @Test
+  public void dumpOfThisJvmGetsTheIndexesMatBuildsWithTheRustIndexer() throws Exception {
+    String rust = rustIndexer();
+    compareWithMat(dumpOfThisJvm(), "--rust", rust);
+  }
+
+  /**
    * A dump of this JVM, with garbage (not a live-only dump), threads holding locals, objects of a class loaded by a
    * class loader of its own, and weak and soft references.
    */
   @Test
   public void dumpOfThisJvmGetsTheIndexesMatBuilds() throws Exception {
+    compareWithMat(dumpOfThisJvm());
+  }
+
+  private File dumpOfThisJvm() throws Exception {
     File dump = directory.resolve("self.hprof").toFile();
     Object[] keep = new Object[4];
     URLClassLoader loader = new URLClassLoader(new URL[] {directory.toUri().toURL()}, null);
@@ -176,19 +203,22 @@ public class ParseCommandTests {
       loader.close();
     }
     Assert.assertNotNull(keep[1]);
-    compareWithMat(dump);
+    return dump;
   }
 
-  private void compareWithMat(File original) throws Exception {
+  private void compareWithMat(File original, String... options) throws Exception {
     File byMat = copy(original, "mat");
     File byCommand = copy(original, "command");
 
     // MAT's own parse
     SnapshotFactory.dispose(SnapshotFactory.openSnapshot(byMat, new HashMap<>(), new VoidProgressListener()));
 
-    Run run = parse(byCommand.getAbsolutePath());
+    List<String> args = new ArrayList<>(List.of(options));
+    args.add(byCommand.getAbsolutePath());
+    Run run = parse(args.toArray(new String[0]));
     Assert.assertEquals(run.out + run.err, 0, run.exit);
     Assert.assertFalse(run.out, run.out.contains("MAT's own parser"));
+    Assert.assertFalse(run.out, run.out.contains("Rust indexer does not handle"));
     Assert.assertTrue(run.out, run.out.contains("Indexed "));
 
     String matPrefix = prefix(byMat);

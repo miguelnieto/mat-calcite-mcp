@@ -107,6 +107,12 @@ val testOSGi by tasks.registering(TestOSGi::class) {
     dependsOn(resolveTests)
     bndrun.set(file("test.bndrun"))
     bundles(sourceSets.test.get().runtimeClasspath, testBundle)
+    // The experimental Rust indexer (indexer-rs/), for the tests of --rust; -Drust.indexer=<path> for another build.
+    // An input, so that the tests run again when it is rebuilt
+    val rustIndexer = System.getProperty("rust.indexer")
+        ?: rootProject.file("indexer-rs/target/release/hprof-indexer").absolutePath
+    properties.put("rust.indexer", rustIndexer)
+    inputs.files(rustIndexer).withPropertyName("rustIndexer")
 }
 
 // Gradle's own test task would run the tests on a plain class path, where MAT has no extension registry

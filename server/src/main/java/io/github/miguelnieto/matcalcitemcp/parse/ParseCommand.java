@@ -39,12 +39,14 @@ public final class ParseCommand {
   public static final String OPTION = "--parse";
 
   private static final String USAGE = String.join(System.lineSeparator(),
-      "usage: java -jar mat-calcite-mcp.jar --parse [--force] <heap dump>...",
+      "usage: java -jar mat-calcite-mcp.jar --parse [--force] [--rust <hprof-indexer>] <heap dump>...",
       "",
       "Builds the index files Eclipse MAT needs for each heap dump (HPROF), next to the dump, so that the MCP",
       "server opens the dump without parsing it.",
       "",
       "  --force   replace index files that already exist",
+      "  --rust    (experimental) read the dump with the Rust indexer of indexer-rs at this path, which",
+      "            writes the same files faster; dumps it does not handle go to the Java parser",
       "",
       "Give the JVM enough heap for the dump, up to 150 bytes per object (-Xmx).");
 
@@ -77,11 +79,23 @@ public final class ParseCommand {
 
   private int run(String[] args) {
     boolean force = false;
+    File rust = null;
     List<File> dumps = new ArrayList<>();
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
       if ("--force".equals(a)) {
         force = true;
+      } else if ("--rust".equals(a)) {
+        if (i + 1 == args.length) {
+          err.println("--rust needs the path of the Rust indexer");
+          err.println(USAGE);
+          return 2;
+        }
+        rust = new File(args[++i]).getAbsoluteFile();
+        if (!rust.canExecute()) {
+          err.println("cannot run the Rust indexer " + rust);
+          return 2;
+        }
       } else if ("--help".equals(a) || "-h".equals(a)) {
         out.println(USAGE);
         return 0;
@@ -100,7 +114,7 @@ public final class ParseCommand {
     int exit = 0;
     for (File dump : dumps) {
       try {
-        parse(dump, force);
+        parse(dump, force, rust);
       } catch (Failure e) {
         err.println("error: " + dump + ": " + e.getMessage());
         exit = 1;
@@ -158,7 +172,7 @@ public final class ParseCommand {
     return result;
   }
 
-  private void parse(File dump, boolean force) throws Exception {
+  private void parse(File dump, boolean force, File rust) throws Exception {
     if (!dump.isFile()) {
       throw new Failure("no such file");
     }
@@ -181,6 +195,15 @@ public final class ParseCommand {
     String reason = FastParser.reasonForMat(dump);
     if (reason == null) {
       try (Lock lock = Lock.take(dump, prefix)) {
+        if (rust != null) {
+          try {
+            inWorkDirectory(dump, prefix, progress, force,
+                workPrefix -> RustIndexer.run(rust, dump, workPrefix, progress));
+            return;
+          } catch (RustIndexer.Unsupported e) {
+            out.println("Using the Java parser, because the Rust indexer does not handle the dump: " + e.getMessage());
+          }
+        }
         try {
           fastParse(dump, prefix, progress, force);
           return;
@@ -195,6 +218,27 @@ public final class ParseCommand {
   }
 
   private void fastParse(File dump, String prefix, Progress progress, boolean force) throws Exception {
+    inWorkDirectory(dump, prefix, progress, force, workPrefix -> {
+      try {
+        return new FastParser(dump, workPrefix, progress).run();
+      } catch (OutOfMemoryError e) {
+        throw new Failure("out of memory; give the JVM more heap with -Xmx (up to 150 bytes per object), or let the"
+            + " MCP server index the dump when it opens it, which needs less heap but takes longer", e);
+      }
+    });
+  }
+
+  /** Writes the index files of a dump under a prefix in a work directory. */
+  private interface Indexer {
+    FastParser.Result index(String workPrefix) throws Exception;
+  }
+
+  /**
+   * Indexes a dump in a work directory next to it, moves the files into place, the master index last, and checks
+   * that MAT opens the dump from them. A failure leaves no index files behind.
+   */
+  private void inWorkDirectory(File dump, String prefix, Progress progress, boolean force, Indexer indexer)
+      throws Exception {
     File directory = dump.getParentFile();
     String fragment = new File(prefix).getName();
     Path work = directory.toPath().resolve("." + fragment + "mat-parse.tmp");
@@ -208,10 +252,7 @@ public final class ParseCommand {
       String workPrefix = work.resolve(fragment).toString();
       FastParser.Result result;
       try {
-        result = new FastParser(dump, workPrefix, progress).run();
-      } catch (OutOfMemoryError e) {
-        throw new Failure("out of memory; give the JVM more heap with -Xmx (up to 150 bytes per object), or let the"
-            + " MCP server index the dump when it opens it, which needs less heap but takes longer", e);
+        result = indexer.index(workPrefix);
       } catch (RuntimeException | IOException | SnapshotException e) {
         if (e instanceof ParseFailure) {
           throw e;
