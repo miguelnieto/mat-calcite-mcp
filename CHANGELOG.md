@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- Dependabot alerts now cover the Java libraries of the jar too: the Build workflow sends the resolved Gradle
+  dependencies to GitHub's dependency graph, which until now held only the Rust indexer's and the workflows'.
+
 ## [0.4.0] - 2026-12-13
 
 The jar now carries the Rust indexer for Linux, macOS and Windows, so `--parse --rust` needs nothing else installed.
