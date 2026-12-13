@@ -872,6 +872,12 @@ pub fn frame_text(dump: &Dump, id: u64) -> Option<String> {
     Some(format!("{class}.{}{} ({location})", f.method, f.signature))
 }
 
+/// The line separator of Java's println, with which MAT's Pass1Parser writes the threads file.
+#[cfg(windows)]
+const NL: &str = "\r\n";
+#[cfg(not(windows))]
+const NL: &str = "\n";
+
 pub fn threads_file(dump: &Dump, m: &Model) -> Option<Vec<u8>> {
     if dump.traces.len() <= 1 {
         return None;
@@ -879,19 +885,20 @@ pub fn threads_file(dump: &Dump, m: &Model) -> Option<Vec<u8>> {
     let mut s = String::new();
     for (_, trace) in dump.traces.iter() {
         let Some(&tid) = m.thread2id.get(&trace.thread_serial) else { continue };
-        s.push_str(&format!("Thread 0x{tid:x}\n"));
+        s.push_str(&format!("Thread 0x{tid:x}{NL}"));
         for id in &trace.frames {
             let Some(frame) = frame_text(dump, *id) else { continue };
             s.push_str(&format!("  at {frame}\r\n"));
         }
-        s.push('\n');
-        s.push_str("  locals:\n");
+        // the end of println(stack), whose frames end in \r\n on every system
+        s.push_str(NL);
+        s.push_str(&format!("  locals:{NL}"));
         if let Some(locals) = m.thread2locals.get(&trace.thread_serial) {
             for &(addr, line) in locals {
-                s.push_str(&format!("    objectId=0x{addr:x}, line={line}\n"));
+                s.push_str(&format!("    objectId=0x{addr:x}, line={line}{NL}"));
             }
         }
-        s.push('\n');
+        s.push_str(NL);
     }
     Some(s.into_bytes())
 }
