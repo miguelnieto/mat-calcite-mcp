@@ -1,8 +1,7 @@
 //! Shortest paths from GC roots to an object, as MAT's `PathsFromGCRootsComputerImpl` finds them for the Leak Suspects
 //! report: a breadth-first search backwards over the inbound references (read back from `inbound.index`), which ends
-//! at the first GC root found, and skips a referrer that refers to the object only through an excluded field: the
-//! `referent` of a `java.lang.ref.Reference` (weak, soft, phantom and final references) and the static
-//! `java.lang.ref.Finalizer.unfinalized`, as `find_leaks` excludes them.
+//! at the first GC root found, and skips a referrer that refers to the object only through an excluded field, as
+//! `find_leaks` excludes them: see [`EXCLUDES`].
 //!
 //! For the instances of a class suspect, [`Paths::from_roots`] is MAT's `MultiplePathsFromGCRootsComputerImpl`: one
 //! breadth-first search forward from all the GC roots over the outbound references (`outbound.index`), which gives
@@ -12,6 +11,15 @@ use crate::heap::Heap;
 use crate::matindex::SortedListsReader;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
+
+/// `find_leaks`' excludes, in its order: each applies to the class and its subclasses (their instances, and their class
+/// objects for static fields), and a later one replaces an earlier one for a class, as MAT's `Path2GCRootsQuery.convert`
+/// puts them in a map. So a `java.lang.ref.Finalizer`, a `Reference`, has `unfinalized` excluded, not `referent`.
+const EXCLUDES: [(&str, &[&str]); 3] = [
+    ("java.lang.ref.Reference", &["referent"]),
+    ("java.lang.ref.Finalizer", &["unfinalized"]),
+    ("java.lang.Runtime", &["<Unfinalized>"]),
+];
 
 /// The search gives up after visiting this many objects.
 const MAX_VISITED: usize = 20_000_000;
@@ -24,6 +32,8 @@ pub struct Paths<'h, 'a> {
     roots: HashMap<u32, i32>,
     /// The objects each thread's stack holds, by thread id.
     locals: HashMap<u32, Vec<u32>>,
+    /// The excluded fields of the classes [`EXCLUDES`] names, by class id.
+    excludes: HashMap<u32, &'static [&'static str]>,
 }
 
 /// A step of a path: the object, and the names of the references from it to the next object.
@@ -40,7 +50,19 @@ impl<'h, 'a> Paths<'h, 'a> {
         roots: HashMap<u32, i32>,
         locals: HashMap<u32, Vec<u32>>,
     ) -> Self {
-        Paths { heap, inbound, outbound, roots, locals }
+        let mut excludes = HashMap::new();
+        for (name, fields) in EXCLUDES {
+            for class in heap.classes_instance_of(name) {
+                excludes.insert(class, fields);
+            }
+        }
+        Paths { heap, inbound, outbound, roots, locals, excludes }
+    }
+
+    /// The excluded fields of a referrer: of its class for an instance, of itself for a class object.
+    fn excluded_fields(&self, from: u32) -> Option<&'static [&'static str]> {
+        let key = if self.heap.is_class(from) { from } else { self.heap.class_id_of(from) };
+        self.excludes.get(&key).copied()
     }
 
     /// The path from a GC root to each target, the root first, as MAT's `MultiplePathsFromGCRootsComputerImpl` finds
@@ -61,13 +83,6 @@ impl<'h, 'a> Paths<'h, 'a> {
     fn bfs(&self, n: usize, targets: &[u32], exclude: bool) -> Vec<Option<Vec<u32>>> {
         const NOT_VISITED: u32 = u32::MAX;
         const NO_PARENT: u32 = u32::MAX - 1;
-        let h = self.heap;
-        // the referrers whose references may be excluded: instances of Reference's subclasses, Finalizer's class
-        let mut reference_class = vec![false; n];
-        for c in h.classes_instance_of("java.lang.ref.Reference") {
-            reference_class[c as usize] = true;
-        }
-        let finalizer: Vec<u32> = h.classes_instance_of("java.lang.ref.Finalizer").into_iter().collect();
         let mut parent = vec![NOT_VISITED; n];
         let mut wanted = vec![false; n];
         let mut count = 0usize;
@@ -91,8 +106,8 @@ impl<'h, 'a> Paths<'h, 'a> {
                 if wanted[x as usize] {
                     count -= 1;
                 }
-                // only a reference's referent and Finalizer's unfinalized are excluded, so most need no check
-                let check = exclude && (reference_class[h.class_id_of(x) as usize] || finalizer.contains(&x));
+                // only the referrers of a few classes may have excluded fields, so most need no check
+                let check = exclude && self.excluded_fields(x).is_some();
                 self.outbound.for_each(x as u64, |child| {
                     if parent[child as usize] != NOT_VISITED || (check && self.excluded(x, child)) {
                         return;
@@ -143,18 +158,8 @@ impl<'h, 'a> Paths<'h, 'a> {
 
     /// Whether `from` refers to `to` only through excluded fields (`SnapshotImpl.refersOnlyThroughExcluded`).
     fn excluded(&self, from: u32, to: u32) -> bool {
-        let h = self.heap;
-        let fields: &[&str] = if h.is_class(from) {
-            if h.class_name_of_class(from) != Some("java.lang.ref.Finalizer") {
-                return false;
-            }
-            &["unfinalized"]
-        } else if h.is_instance_of(from, "java.lang.ref.Reference") {
-            &["referent"]
-        } else {
-            return false;
-        };
-        h.references(from, to).iter().all(|r| fields.contains(&r.as_str()))
+        let Some(fields) = self.excluded_fields(from) else { return false };
+        self.heap.references(from, to).iter().all(|r| fields.contains(&r.as_str()))
     }
 
     /// The shortest path from a GC root to the object, the root first; None when none is found.

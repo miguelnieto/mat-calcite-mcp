@@ -9,7 +9,7 @@
 use crate::analysis::Reachable;
 use crate::heap::{decode, Heap, Value};
 use crate::paths::{Paths, Step};
-use crate::matcol::expand_size;
+use crate::matcol::{expand_size, MatLongMap};
 use crate::parse::{frame_text, Dump, Model};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -445,15 +445,24 @@ fn common_path(c: &Ctx, paths: &[Vec<u32>], searched: usize) -> CommonPath {
     let mut through: Vec<&Vec<u32>> = paths.iter().collect();
     let mut steps = Vec::new();
     let mut depth = 0;
+    // MultiplePathsFromGCRootsRecord.nextLevel: the objects at that depth of the paths, in the order MAT's
+    // HashMapIntObject lists them, then Arrays.sort (stable) by the number of paths, the most first; so when several
+    // have as many paths, the first is MAT's
     let group = |list: &[&Vec<u32>], depth: usize| -> Vec<(u32, usize, i64)> {
-        let mut m: HashMap<u32, (usize, i64)> = HashMap::new();
+        let mut index: HashMap<u32, usize> = HashMap::new();
+        let mut order = MatLongMap::new();
+        let mut v: Vec<(u32, usize, i64)> = Vec::new();
         for p in list.iter().filter(|p| p.len() > depth) {
-            let e = m.entry(p[depth]).or_default();
-            e.0 += 1;
-            e.1 += retained_end(p);
+            let k = *index.entry(p[depth]).or_insert_with(|| {
+                order.put(p[depth] as i64, v.len());
+                v.push((p[depth], 0, 0));
+                v.len() - 1
+            });
+            v[k].1 += 1;
+            v[k].2 += retained_end(p);
         }
-        let mut v: Vec<(u32, usize, i64)> = m.into_iter().map(|(k, (n, r))| (k, n, r)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut v: Vec<(u32, usize, i64)> = order.iter().map(|(_, &k)| v[k]).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
         v
     };
     let mut level = group(&through, depth);
@@ -543,7 +552,11 @@ fn suspects(c: &Ctx, out: &mut String) {
     groups.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     for (class, instances, retained) in groups {
         let common = c.i.paths.map(|p| {
-            let found: Vec<Vec<u32>> = p.from_roots(c.i.r.n, &instances).into_iter().flatten().collect();
+            // in id order, as SnapshotImpl.getHistogram lists a class's objects: the order of the paths decides which
+            // of several objects with as many paths MAT takes
+            let mut ids = instances.clone();
+            ids.sort_unstable();
+            let found: Vec<Vec<u32>> = p.from_roots(c.i.r.n, &ids).into_iter().flatten().collect();
             common_path(c, &found, instances.len())
         });
         list.push(Suspect::Group { class, instances, retained, common });

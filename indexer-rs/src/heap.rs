@@ -193,11 +193,6 @@ impl<'a> Heap<'a> {
         self.names.get(&class).copied().into_iter().chain(self.supers.get(&class).into_iter().flatten().copied())
     }
 
-    /// The name of a class, by the id of its class object.
-    pub fn class_name_of_class(&self, id: u32) -> Option<&str> {
-        self.names.get(&id).copied()
-    }
-
     /// Whether an object is a class object.
     pub fn is_class(&self, id: u32) -> bool {
         self.names.contains_key(&id)

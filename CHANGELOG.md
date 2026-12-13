@@ -13,9 +13,12 @@ The jar now carries the Rust indexer for Linux, macOS and Windows, so `--parse -
 
 ### Fixed
 
-- The heap report's common path of a class suspect, and so its accumulation point, could differ from MAT's: it
-  searched the paths of 1,000 of the instances, one at a time, backwards from each. It now finds them as MAT does,
-  all at once, forward from the GC roots, so among equally short paths it takes the one MAT takes.
+- The heap report's common path of a class suspect, and so its accumulation point, could differ from MAT's. It
+  searched the paths of 1,000 of the instances, one at a time, backwards from each; skipped a `Finalizer`'s
+  `referent`, which MAT's `find_leaks` follows (it excludes `unfinalized` there instead); and among objects holding
+  as many of the instances, took the one with the lowest id. It now does as MAT does: one search forward from the GC
+  roots for all the instances, MAT's excludes, and ties in the order of MAT's hash map. On MAT's test dumps and a
+  dump of a running JVM, the common paths of 108 groups of 11 classes match MAT's.
 - `--query --out` printed `?` for an arrow in its progress line with Java 17 on Windows.
 
 ## [0.3.0] - 2026-12-13
