@@ -37,3 +37,20 @@ jobs:
         with:
           name: mat-calcite-mcp
           path: server/build/distributions/executable/mat-calcite-mcp.jar
+
+  dependency-graph:
+    # GitHub reads no Gradle build by itself: this sends the resolved Java dependencies to the repository's dependency
+    # graph, so that Dependabot alerts on them as it does on the Rust indexer's and the workflows'. Not from a fork's
+    # pull request, whose token cannot write it.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Dependency graph
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/dependency-submission@v6
